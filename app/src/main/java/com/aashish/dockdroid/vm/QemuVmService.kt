@@ -1,0 +1,399 @@
+package com.aashish.dockdroid.vm
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.aashish.dockdroid.MainActivity
+import com.aashish.dockdroid.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Foreground service that owns the QEMU process.
+ *
+ * Why a foreground service: Android will happily kill a background process
+ * (and its child QEMU) when the user switches apps. A persistent
+ * notification + partial WakeLock is the sanctioned way to say "the user
+ * explicitly started this VM and wants it to keep running".
+ *
+ * Shutdown order is deliberate:
+ *   1. QMP system_powerdown (ACPI) — guest shuts down cleanly.
+ *   2. Wait up to [SHUTDOWN_TIMEOUT_MS] for QEMU to exit.
+ *   3. destroy(), wait, then destroyForcibly() as a last resort.
+ * Killing QEMU without step 1 risks corrupting the qcow2 / guest filesystem.
+ */
+class QemuVmService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var qemuProcess: Process? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var statsJob: Job? = null
+    private var startedAtMs: Long = 0
+
+    private lateinit var paths: VmPaths
+    private val config = VmConfig.DEFAULT
+
+    override fun onCreate() {
+        super.onCreate()
+        paths = VmPaths(filesDir, applicationInfo.nativeLibraryDir)
+        createNotificationChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> startVm()
+            ACTION_STOP -> scope.launch { stopVm() }
+            else -> Unit
+        }
+        // If Android kills us, do not auto-restart a VM the user may not want.
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        // Best effort: ask the guest to power down. Do not cancel the scope
+        // here or the shutdown coroutine would be killed immediately.
+        if (qemuProcess?.isAlive == true) {
+            scope.launch { stopVm() }
+        }
+        super.onDestroy()
+    }
+
+    private fun startVm() {
+        if (qemuProcess?.isAlive == true) return
+
+        val setup = AssetProvisioner(this, paths).checkSetup()
+        VmRepository.update { it.copy(setup = setup) }
+        if (!setup.canStart) {
+            VmRepository.setStatus(
+                VmStatus.SETUP_MISSING,
+                buildString {
+                    append("Setup incomplete: ")
+                    if (!setup.qemuBinaryPresent) append("QEMU binary missing from nativeLibraryDir. ")
+                    if (!setup.diskImagePresent) append("Alpine disk image not provisioned yet. ")
+                    append("See README 'Supplying QEMU + the Alpine image'.")
+                }
+            )
+            stopSelf()
+            return
+        }
+
+        startForegroundWithNotification("Starting Alpine VM…")
+        acquireWakeLock()
+        VmRepository.setStatus(VmStatus.STARTING, "Launching QEMU…")
+
+        scope.launch {
+            try {
+                // Stale sockets/pidfiles from a previous run confuse QMP.
+                paths.qmpSocket.delete()
+                paths.pidFile.delete()
+
+                val kvm = QemuCommand.isKvmUsable()
+                val command = QemuCommand.build(paths, config, kvmAvailable = kvm)
+                appendLog("Starting: ${command.joinToString(" ")}")
+                appendLog(
+                    if (kvm) "Accelerator: KVM (hardware virtualisation)"
+                    else "Accelerator: TCG (software emulation — expect it to be slow)"
+                )
+
+                val process = ProcessBuilder(command)
+                    .directory(paths.vmDir)
+                    .redirectErrorStream(true)
+                    .apply {
+                        // QEMU's bundled .so dependencies live next to it.
+                        environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
+                    }
+                    .start()
+                qemuProcess = process
+                startedAtMs = System.currentTimeMillis()
+                VmRepository.update {
+                    it.copy(
+                        status = VmStatus.RUNNING,
+                        message = "VM running, guest is booting…",
+                        stats = it.stats.copy(accelerator = if (kvm) "kvm" else "tcg"),
+                    )
+                }
+                updateNotification("Alpine VM running (${if (kvm) "KVM" else "TCG emulation"})")
+
+                launch { captureOutput(process) }
+                launch { watchProcessExit(process) }
+                launch { pollDockerReady() }
+                startStatsPolling()
+            } catch (e: Exception) {
+                appendLog("Failed to start QEMU: ${e.message}")
+                VmRepository.setStatus(VmStatus.ERROR, "Failed to start QEMU: ${e.message}")
+                cleanupAfterExit()
+            }
+        }
+    }
+
+    private suspend fun stopVm() {
+        val process = qemuProcess
+        if (process == null || !process.isAlive) {
+            cleanupAfterExit()
+            return
+        }
+        VmRepository.setStatus(VmStatus.STOPPING, "Shutting the guest down cleanly…")
+        updateNotification("Shutting down Alpine VM…")
+
+        // 1) Clean ACPI shutdown via QMP.
+        val qmpOk = try {
+            QmpClient(paths.qmpSocket).systemPowerdown()
+            true
+        } catch (e: Exception) {
+            appendLog("QMP system_powerdown failed (${e.message}); falling back to signals.")
+            false
+        }
+
+        // 2) Give the guest time to power off.
+        val exited = withContext(Dispatchers.IO) {
+            val deadline = System.currentTimeMillis() + SHUTDOWN_TIMEOUT_MS
+            while (process.isAlive && System.currentTimeMillis() < deadline) delay(250)
+            !process.isAlive
+        }
+
+        // 3) Escalate only if we must.
+        if (!exited) {
+            appendLog(
+                if (qmpOk) "Guest did not power off in time; terminating QEMU."
+                else "Terminating QEMU (unclean shutdown — guest filesystem may need fsck)."
+            )
+            process.destroy()
+            delay(3_000)
+            if (process.isAlive) process.destroyForcibly()
+        }
+        cleanupAfterExit()
+    }
+
+    private fun cleanupAfterExit() {
+        statsJob?.cancel()
+        qemuProcess = null
+        releaseWakeLock()
+        VmRepository.update {
+            it.copy(
+                status = VmStatus.STOPPED,
+                message = "VM is stopped.",
+                containers = emptyList(),
+                stats = VmStats(),
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /** Copy QEMU stdout/stderr (incl. guest serial console) to vm/qemu.log. */
+    private suspend fun captureOutput(process: Process) = withContext(Dispatchers.IO) {
+        try {
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line -> appendLog(line) }
+            }
+        } catch (e: Exception) {
+            // Stream closes when QEMU exits; that is expected.
+        }
+    }
+
+    private suspend fun watchProcessExit(process: Process) = withContext(Dispatchers.IO) {
+        val exitCode = process.waitFor()
+        appendLog("QEMU exited with code $exitCode")
+        if (VmRepository.state.value.status != VmStatus.STOPPING) {
+            VmRepository.setStatus(
+                if (exitCode == 0) VmStatus.STOPPED else VmStatus.ERROR,
+                if (exitCode == 0) "VM powered off."
+                else "QEMU exited unexpectedly (code $exitCode). See Logs tab.",
+            )
+        }
+        cleanupAfterExit()
+    }
+
+    /** Poll SSH until Docker answers, then flip RUNNING -> READY. */
+    private suspend fun pollDockerReady() {
+        val docker = DockerController(paths, config)
+        // TCG boot can take minutes. Poll patiently, but not forever.
+        repeat(READY_POLL_ATTEMPTS) {
+            if (qemuProcess?.isAlive != true) return
+            if (docker.isDockerReady()) {
+                VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
+                updateNotification("Alpine VM ready — Docker is up")
+                return
+            }
+            delay(READY_POLL_INTERVAL_MS)
+        }
+        if (qemuProcess?.isAlive == true) {
+            VmRepository.update {
+                it.copy(
+                    message = "VM running, but Docker has not answered over SSH yet. " +
+                        "Under TCG this can take a long time; check the Logs tab."
+                )
+            }
+        }
+    }
+
+    private fun startStatsPolling() {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            while (isActive && qemuProcess?.isAlive == true) {
+                VmRepository.update { state ->
+                    state.copy(stats = readStats(state.stats.accelerator))
+                }
+                delay(2_000)
+            }
+        }
+    }
+
+    private fun readStats(accelerator: String): VmStats {
+        val pid = try {
+            paths.pidFile.readText().trim().toIntOrNull()
+        } catch (e: Exception) {
+            null
+        }
+        val rssMb = pid?.let { p ->
+            try {
+                File("/proc/$p/status").readLines()
+                    .firstOrNull { it.startsWith("VmRSS:") }
+                    ?.filter { it.isDigit() }?.toLongOrNull()?.div(1024)
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
+            .getMemoryInfo(memInfo)
+        return VmStats(
+            qemuPid = pid,
+            qemuRssMb = rssMb,
+            deviceAvailableRamMb = memInfo.availMem / (1024 * 1024),
+            uptimeSeconds = if (startedAtMs > 0) {
+                (System.currentTimeMillis() - startedAtMs) / 1000
+            } else 0,
+            accelerator = accelerator,
+        )
+    }
+
+    private fun appendLog(line: String) {
+        try {
+            paths.qemuLog.appendText(line + "\n")
+        } catch (e: Exception) {
+            // Logging must never crash the service.
+        }
+        VmRepository.update { state ->
+            val tail = (state.logTail + line + "\n").takeLast(MAX_LOG_TAIL_CHARS)
+            state.copy(logTail = tail)
+        }
+    }
+
+    // --- Notification / WakeLock plumbing ---------------------------------
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_ID,
+                "Alpine VM",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { description = "Shows while the Alpine Linux VM is running" }
+        )
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openApp = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopVm = PendingIntent.getService(
+            this, 1,
+            Intent(this, QemuVmService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(openApp)
+            .addAction(android.R.drawable.ic_media_pause, "Stop VM", stopVm)
+            .build()
+    }
+
+    private fun startForegroundWithNotification(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    private fun acquireWakeLock() {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "DockDroid:qemu",
+        ).apply {
+            setReferenceCounted(false)
+            // Bounded: a forgotten VM should not drain the battery forever.
+            acquire(WAKELOCK_TIMEOUT_MS)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (e: Exception) {
+            // Already released / timed out.
+        }
+        wakeLock = null
+    }
+
+    companion object {
+        const val ACTION_START = "com.aashish.dockdroid.START_VM"
+        const val ACTION_STOP = "com.aashish.dockdroid.STOP_VM"
+        private const val CHANNEL_ID = "alpine_vm"
+        private const val NOTIFICATION_ID = 1001
+        private const val SHUTDOWN_TIMEOUT_MS = 30_000L
+        private const val WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours
+        private const val READY_POLL_ATTEMPTS = 60
+        private const val READY_POLL_INTERVAL_MS = 5_000L
+        private const val MAX_LOG_TAIL_CHARS = 32_000
+
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, QemuVmService::class.java).setAction(ACTION_START),
+            )
+        }
+
+        fun stop(context: Context) {
+            context.startService(
+                Intent(context, QemuVmService::class.java).setAction(ACTION_STOP)
+            )
+        }
+    }
+}

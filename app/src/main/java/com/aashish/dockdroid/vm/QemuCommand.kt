@@ -1,0 +1,70 @@
+package com.aashish.dockdroid.vm
+
+import java.io.File
+
+/**
+ * Builds the qemu-system-aarch64 command line. Pure function so it is
+ * unit-testable without Android.
+ *
+ * Notes:
+ * - Unrooted phones almost never expose /dev/kvm, so the normal path is TCG
+ *   software emulation (thread=multi). That works, but it is SLOW: booting
+ *   Alpine takes minutes and Docker inside will feel like a very old PC.
+ * - When /dev/kvm is readable+writable (rooted / KVM-enabled devices) we use
+ *   `-accel kvm -cpu host`, the modern spelling of `-enable-kvm`. Combining
+ *   `-accel tcg` with `-enable-kvm` would conflict, so it is either/or.
+ * - User-mode networking (slirp) needs no root and gives us hostfwd, at the
+ *   cost of NAT-only networking for the guest.
+ */
+object QemuCommand {
+
+    fun isKvmUsable(kvmDevice: File = File("/dev/kvm")): Boolean =
+        kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
+
+    fun build(
+        paths: VmPaths,
+        config: VmConfig = VmConfig.DEFAULT,
+        kvmAvailable: Boolean,
+        extraForwards: List<PortForward> = emptyList(),
+    ): List<String> {
+        val forwards = buildList {
+            add(PortForward(config.sshHostPort, config.sshGuestPort, builtIn = true))
+            add(PortForward(config.webHostPort, config.webGuestPort, builtIn = true))
+            addAll(extraForwards.filter { !it.builtIn })
+        }
+        val netdev = buildString {
+            append("user,id=net0")
+            forwards.forEach { f ->
+                append(",hostfwd=${f.protocol}::${f.hostPort}-:${f.guestPort}")
+            }
+        }
+
+        return buildList {
+            add(paths.qemuBinary.absolutePath)
+            addAll(listOf("-machine", "virt"))
+            if (kvmAvailable) {
+                addAll(listOf("-accel", "kvm"))
+                addAll(listOf("-cpu", "host"))
+            } else {
+                addAll(listOf("-accel", "tcg,thread=multi"))
+                addAll(listOf("-cpu", "max"))
+            }
+            addAll(listOf("-smp", config.vcpus.toString()))
+            addAll(listOf("-m", config.ramMb.toString()))
+            addAll(
+                listOf(
+                    "-drive",
+                    "file=${paths.diskImage.absolutePath},if=virtio,cache=writeback,format=qcow2",
+                )
+            )
+            addAll(listOf("-netdev", netdev))
+            addAll(listOf("-device", "virtio-net-pci,netdev=net0"))
+            // QMP control channel over a Unix socket in our private filesDir.
+            addAll(listOf("-qmp", "unix:${paths.qmpSocket.absolutePath},server=on,wait=off"))
+            addAll(listOf("-pidfile", paths.pidFile.absolutePath))
+            // Headless: serial console goes to the process stdout, which the
+            // service captures into vm/qemu.log for the Logs tab.
+            add("-nographic")
+        }
+    }
+}

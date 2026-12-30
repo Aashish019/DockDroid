@@ -1,0 +1,107 @@
+package com.aashish.dockdroid.vm
+
+import java.io.File
+
+/** Static configuration for the guest. Kept in one place on purpose. */
+data class VmConfig(
+    val vcpus: Int = 4,
+    val ramMb: Int = 2048,
+    val sshHostPort: Int = 2222,
+    val sshGuestPort: Int = 22,
+    val webHostPort: Int = 8080,
+    val webGuestPort: Int = 8080,
+    /** User inside the Alpine guest. Key auth only — see docs/SSH.md. */
+    val sshUser: String = "docker",
+) {
+    companion object {
+        val DEFAULT = VmConfig()
+    }
+}
+
+/** Well-known file locations. Everything mutable lives under filesDir/vm. */
+class VmPaths(filesDir: File, nativeLibraryDir: String) {
+    val vmDir: File = File(filesDir, "vm").apply { mkdirs() }
+    val diskImage: File = File(vmDir, "alpine.qcow2")
+    val qmpSocket: File = File(vmDir, "qmp.sock")
+    val pidFile: File = File(vmDir, "qemu.pid")
+    val qemuLog: File = File(vmDir, "qemu.log")
+    val sshDir: File = File(filesDir, "ssh").apply { mkdirs() }
+    val sshPrivateKey: File = File(sshDir, "id_ed25519")
+    val sshKnownHosts: File = File(sshDir, "known_hosts")
+
+    // QEMU ships as "libraries" so Android extracts them to nativeLibraryDir,
+    // one of the few places SELinux allows executing binaries from.
+    val qemuBinary: File = File(nativeLibraryDir, "libqemu-system-aarch64.so")
+    val qemuImgBinary: File = File(nativeLibraryDir, "libqemu-img.so")
+}
+
+enum class VmStatus {
+    STOPPED,
+    /** QEMU binary and/or disk image missing — app cannot start the VM yet. */
+    SETUP_MISSING,
+    PROVISIONING,
+    STARTING,
+    /** QEMU process is up; guest may still be booting. */
+    RUNNING,
+    /** SSH answered and `docker info` worked. */
+    READY,
+    STOPPING,
+    ERROR,
+}
+
+data class SetupCheck(
+    val qemuBinaryPresent: Boolean = false,
+    val qemuImgPresent: Boolean = false,
+    val diskImagePresent: Boolean = false,
+    val diskImageBytes: Long = 0,
+    val bundledImageAssetPresent: Boolean = false,
+    val sshKeyPresent: Boolean = false,
+) {
+    val canStart: Boolean get() = qemuBinaryPresent && diskImagePresent
+}
+
+data class VmStats(
+    val qemuPid: Int? = null,
+    val qemuRssMb: Long? = null,
+    val deviceAvailableRamMb: Long? = null,
+    val uptimeSeconds: Long = 0,
+    val accelerator: String = "tcg",
+)
+
+data class PortForward(
+    val hostPort: Int,
+    val guestPort: Int,
+    val protocol: String = "tcp",
+    /** true for the two forwards baked into the QEMU command line at boot. */
+    val builtIn: Boolean = false,
+)
+
+data class DockerContainer(
+    val id: String,
+    val name: String,
+    val image: String,
+    val state: String,
+    val status: String,
+    val ports: String,
+) {
+    val isRunning: Boolean get() = state.equals("running", ignoreCase = true)
+}
+
+data class VmUiState(
+    val status: VmStatus = VmStatus.STOPPED,
+    val message: String = "VM is stopped.",
+    val setup: SetupCheck = SetupCheck(),
+    val stats: VmStats = VmStats(),
+    val containers: List<DockerContainer> = emptyList(),
+    val containersLoading: Boolean = false,
+    val portForwards: List<PortForward> = listOf(
+        PortForward(VmConfig.DEFAULT.sshHostPort, VmConfig.DEFAULT.sshGuestPort, builtIn = true),
+        PortForward(VmConfig.DEFAULT.webHostPort, VmConfig.DEFAULT.webGuestPort, builtIn = true),
+    ),
+    val provisionProgress: Float? = null,
+    val logTail: String = "",
+) {
+    val isRunning: Boolean
+        get() = status == VmStatus.RUNNING || status == VmStatus.READY ||
+            status == VmStatus.STARTING
+}

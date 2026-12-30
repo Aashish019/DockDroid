@@ -1,0 +1,22 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+
+# QEMU binaries and VM images are large, licence-encumbered, and built
+# separately (see scripts/ and app/src/main/jniLibs/README.md).
+# Never commit them, and never commit SSH keys.
+app/src/main/jniLibs/**/*.so
+app/src/main/assets/*.qcow2
+app/src/main/assets/*.qcow2.xz
+*.qcow2
+*.qcow2.xz
+*.img
+id_rsa*
+id_ed25519*
+*.pem
+known_hosts

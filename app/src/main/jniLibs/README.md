@@ -1,0 +1,32 @@
+# jniLibs — QEMU binaries go here (not committed)
+
+Place Android ARM64 builds of QEMU in `arm64-v8a/`, named exactly:
+
+```
+app/src/main/jniLibs/arm64-v8a/libqemu-system-aarch64.so   (the qemu-system-aarch64 executable)
+app/src/main/jniLibs/arm64-v8a/libqemu-img.so              (the qemu-img executable)
+app/src/main/jniLibs/arm64-v8a/lib*.so                     (their shared-library dependencies)
+```
+
+Why the funny names? Android only extracts files matching `lib*.so` from
+`jniLibs/<abi>/` into `applicationInfo.nativeLibraryDir`, and that directory
+is one of the few places SELinux allows an unrooted app to `execve()` from.
+A file literally named `qemu-system-aarch64` would either not be extracted
+or not be executable. This is the same trick Termux-style apps rely on in
+spirit, adapted to the app sandbox.
+
+Requirements for the binaries:
+
+- Built for Android (Bionic libc), `aarch64`, PIE executables.
+- Linked only against libraries that are either in this folder or provided
+  by Android itself. The service sets `LD_LIBRARY_PATH=nativeLibraryDir`.
+- Must include user-mode networking (slirp) for `-netdev user,hostfwd=...`,
+  virtio block/net devices, and the `virt` machine. A headless build
+  (no GTK/SDL) is what we want.
+- QEMU is GPL-2.0 (with LGPL parts). If you distribute an APK containing
+  QEMU, you must comply with those licences, including source availability.
+  See `docs/LICENSING.md`.
+
+These files are git-ignored on purpose: they are large, architecture
+specific, and built separately. See `scripts/build-qemu-android.sh` for the
+(best-effort, currently untested) cross-compile recipe and the alternatives.
