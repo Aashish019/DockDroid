@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 
@@ -31,12 +32,23 @@ class QmpClient(private val socketFile: File) {
                     // Blocking reads ignore coroutine timeouts, so the
                     // socket itself needs a read timeout too.
                     socket.soTimeout = TIMEOUT_MS.toInt()
-                    socket.connect(
-                        LocalSocketAddress(
-                            socketFile.absolutePath,
-                            LocalSocketAddress.Namespace.FILESYSTEM,
+                    try {
+                        socket.connect(
+                            LocalSocketAddress(
+                                socketFile.absolutePath,
+                                LocalSocketAddress.Namespace.FILESYSTEM,
+                            )
                         )
-                    )
+                    } catch (e: IOException) {
+                        // Distinguish "QMP socket not there (yet)" from
+                        // errors after connecting: stopVm() retries the
+                        // former briefly and uses a short shutdown grace
+                        // only if QMP never connected at all.
+                        throw QmpNotConnectedException(
+                            "Could not connect to QMP socket ${socketFile.absolutePath}: ${e.message}",
+                            e,
+                        )
+                    }
                     val reader = BufferedReader(InputStreamReader(socket.inputStream))
                     val writer = OutputStreamWriter(socket.outputStream)
 
@@ -156,3 +168,7 @@ class QmpClient(private val socketFile: File) {
 }
 
 class QmpException(message: String) : Exception(message)
+
+/** The QMP socket could not be connected to at all (missing/refused). */
+class QmpNotConnectedException(message: String, cause: Throwable? = null) :
+    Exception(message, cause)
