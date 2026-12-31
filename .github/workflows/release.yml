@@ -1,0 +1,170 @@
+name: Release
+
+# Manual release: Actions -> Release -> Run workflow.
+# Builds the debug APK exactly like CI (QEMU fetched, stable signing
+# if the secret is set, contents verified), renames it
+# DockDroid-<version>.apk, and creates the GitHub Release + tag
+# with that APK attached. The workflow builds from the branch/tag
+# selected when dispatching — for v1.0.0 run it on main BEFORE the
+# v2 changes land (or select the v1 commit), for v2.0.0 after.
+# Release notes come from docs/RELEASE-<version>.md when present.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. v1.0.0 or v2.0.0"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - name: Validate version input
+        run: |
+          VERSION="${{ inputs.version }}"
+          if ! echo "$VERSION" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version must look like v1.0.0 (got: $VERSION)"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VERSION#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # GitHub's ubuntu runners already ship the Android SDK, so we only
+      # accept licenses and make sure the platform/build-tools we need are
+      # installed. (android-actions/setup-android was failing here.)
+      - name: Accept Android SDK licenses and install packages
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0"
+
+      # No gradle-wrapper.jar is committed yet, so CI installs Gradle
+      # directly. Once the wrapper jar is uploaded, this step can be
+      # dropped in favour of ./gradlew.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+
+      # Fetch QEMU (Termux build) into jniLibs + bundled edk2 firmware
+      # into assets, so the APK artifact actually contains QEMU and can
+      # boot on a phone. The script is python3 stdlib only; it needs
+      # readelf (binutils), dpkg-deb and tar, and network access to
+      # packages.termux.dev. It verifies every .deb SHA-256 against
+      # the apt index, the ELF dependency closure, and the firmware
+      # SHA-256 pin, and fails loudly on any mismatch.
+      # NOTE: the APK grows by ~71 MB (legacy jniLibs packaging stores
+      # .so uncompressed) + ~1.6 MB compressed firmware.
+      # The guest image is NOT in the APK: it downloads on first run
+      # (DownloadConfig, SHA-256 verified).
+      - name: Cache Termux QEMU downloads
+        uses: actions/cache@v4
+        with:
+          path: .qemu-termux-build/debs
+          key: termux-qemu-${{ hashFiles('scripts/fetch-termux-qemu.py') }}
+
+      - name: Fetch QEMU + firmware (Termux)
+        run: |
+          command -v readelf >/dev/null || sudo apt-get update -qq && sudo apt-get install -y -qq binutils
+          python3 scripts/fetch-termux-qemu.py
+
+      # Stable debug signing: each runner otherwise generates a fresh
+      # debug keystore, consecutive APKs have different certificates,
+      # and Android refuses the update ("App not installed").
+      # One-time setup (README "Updating the APK"): generate a debug
+      # keystore, base64 it, store as Actions secret
+      # DOCKDROID_DEBUG_KEYSTORE_BASE64. Without the secret the build
+      # still works, but updates won't install over a previous APK.
+      - name: Restore stable debug keystore
+        env:
+          DOCKDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.DOCKDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DOCKDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DOCKDROID_DEBUG_KEYSTORE_BASE64" | base64 -d \
+              > "$RUNNER_TEMP/dockdroid-debug.keystore"
+            echo "DOCKDROID_KEYSTORE_PATH=$RUNNER_TEMP/dockdroid-debug.keystore" >> "$GITHUB_ENV"
+            echo "Signing debug APK with the stable CI keystore."
+          else
+            echo "::warning::DOCKDROID_DEBUG_KEYSTORE_BASE64 secret not set — this APK is signed with an ephemeral runner key and will NOT install as an update over a previous DockDroid APK (signature mismatch). See README 'Updating the APK'."
+          fi
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      # A public CI artifact with QEMU inside distributes GPL
+      # binaries, so the licence notice must be in the APK too.
+      # Fail the build if QEMU, key deps, firmware or notices are
+      # missing — an APK without them cannot boot and must not ship
+      # as if it could.
+      - name: Verify APK contains QEMU, firmware and licence notice
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+          LISTING=$(unzip -l "$APK")
+          echo "$LISTING" | grep -E "libqemu|QEMU_EFI|licences" || true
+          for entry in \
+            "lib/arm64-v8a/libqemu-system-aarch64.so" \
+            "lib/arm64-v8a/libqemu-img.so" \
+            "lib/arm64-v8a/libglib-2.0.so" \
+            "lib/arm64-v8a/libpixman-1.so" \
+            "lib/arm64-v8a/libslirp.so" \
+            "assets/firmware/QEMU_EFI.fd" \
+            "assets/licences/QEMU-LICENCE.txt" \
+            "assets/licences/edk2-licenses.txt"; do
+            if ! echo "$LISTING" | grep -qF "$entry"; then
+              echo "::error::APK is missing $entry"
+              exit 1
+            fi
+            echo "ok: $entry"
+          done
+
+      - name: Create GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          OUT="DockDroid-$VERSION.apk"
+          cp "$APK" "$OUT"
+          echo "Release asset: $OUT ($(du -h "$OUT" | cut -f1))"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "::error::Release/tag $VERSION already exists. Bump the version or delete the old release first."
+            exit 1
+          fi
+          NOTES_ARGS=()
+          if [ -f "docs/RELEASE-$VERSION.md" ]; then
+            NOTES_ARGS=(--notes-file "docs/RELEASE-$VERSION.md")
+          else
+            echo "::warning::docs/RELEASE-$VERSION.md not found; using generated notes."
+            NOTES_ARGS=(--generate-notes)
+          fi
+          PRERELEASE_ARGS=()
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+          gh release create "$VERSION" "$OUT" \
+            --title "DockDroid $VERSION" \
+            "${NOTES_ARGS[@]}" "${PRERELEASE_ARGS[@]}"
+          echo "Published DockDroid $VERSION with $OUT"
