@@ -93,6 +93,9 @@ class QemuVmService : Service() {
     private fun startVm() {
         if (qemuProcess?.isAlive == true || startJob?.isActive == true) return
         stopRequested = false
+        // Fresh boot: the first user Docker command gets the extended
+        // first-command-after-boot timeout budget again.
+        DockerController.resetFirstCommandAllowance()
 
         // We were started with startForegroundService(), so we MUST call
         // startForeground() promptly even on the setup-missing path —
@@ -276,6 +279,8 @@ class QemuVmService : Service() {
     }
 
     private fun cleanupAfterExit() {
+        // VM gone: next boot's first command is cold again.
+        DockerController.resetFirstCommandAllowance()
         statsJob?.cancel()
         startJob = null
         qemuProcess = null
@@ -325,8 +330,14 @@ class QemuVmService : Service() {
      * Polls for as long as QEMU is alive: under TCG a boot can take far
      * longer than any fixed attempt budget, and giving up meant a slow
      * boot never reached READY even though Docker eventually came up.
-     * Interval backs off to a cap so a long boot is not hammered with an
-     * SSH attempt (15 s timeout each) every few seconds forever.
+     * One probe timing out never declares failure — it just retries —
+     * and a single probe gets 120 s (DockerTimeouts.READY_PROBE_MS) so
+     * a ~2-minute first Docker response after boot can succeed in one
+     * attempt; a not-yet-booted guest still fails fast via the capped
+     * SSH connect. Interval backs off to a cap so a long boot is not
+     * hammered with SSH attempts every few seconds forever. The probe
+     * does not consume the first-command timeout allowance (see
+     * FirstCommandTracker).
      */
     private suspend fun pollDockerReady() {
         val docker = DockerController(paths, config)

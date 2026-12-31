@@ -26,7 +26,7 @@ EFI=~/QEMU_EFI.fd
 date '+QEMU start: %H:%M:%S'
 time qemu-system-aarch64 \
   -machine virt -accel tcg,thread=multi -cpu max \
-  -smp 4 -m 2048 \
+  -smp 2 -m 2048 \
   -bios "$EFI" \
   -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
   -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
@@ -34,6 +34,8 @@ time qemu-system-aarch64 \
   -device virtio-rng-pci,romfile= \
   -nographic
 ```
+
+(`-smp 2` matches the app default — see Comparison test A for why.)
 
 Record: **boot time = (time the `login:` prompt appears) − (QEMU start
 time)**. The `time` wrapper only reports when QEMU exits, so it is a
@@ -131,13 +133,30 @@ Conclusion: container actions are slow under TCG. The app therefore
 uses generous per-operation SSH timeouts (ps/logs 90 s, start/stop
 180 s, restart 240 s, deploy/compose 600 s — see `DockerTimeouts`),
 shows progress with elapsed time, and blocks double taps while an
-action is in flight.
+action is in flight. The first command after boot is much slower
+again (see Comparison test A), so the first user Docker command each
+boot gets +180 s on top of its normal budget.
 
-## Comparison test A: `-smp 4` vs `-smp 2`
+## Comparison test A: `-smp 4` vs `-smp 2` — done, `-smp 2` wins
 
-The app defaults to `-smp 4` (`VmConfig.vcpus = 4`). To decide whether
-that beats the 2 vCPU baseline, rerun the exact same measurements with
-only the vCPU count changed. Keep RAM (2048 MB), disk, and forwards
+Measured 2026-12-31 on the author's phone (aarch64, 2048 MB, bridge
+network). At `-smp 4`: first `docker run --rm hello-world` after boot
+**2m7s (127 s)**, then cached runs **60.6 s, 58.1 s, 58.7 s**. At
+`-smp 2` the cached run was **50 s** (single sample). **4 vCPUs gave
+no speedup** — under TCG the extra vCPU threads contend for the
+phone's real cores — so the app default is now `-smp 2`
+(`VmConfig.vcpus = 2`).
+
+Two lessons baked into the app: (1) default to 2 vCPUs; (2) the
+**first command after boot is much slower** than later ones (127 s
+vs ~59 s cached — cold daemon/containerd/page cache), so the first
+user Docker command each boot gets +180 s timeout allowance
+(`DockerTimeouts.FIRST_COMMAND_EXTRA_MS`), and the readiness probe
+gets 120 s so a ~2-minute first Docker response can succeed in one
+attempt (polling retries regardless while QEMU is alive).
+
+To rerun the comparison, use the exact same measurements with only
+the vCPU count changed. Keep RAM (2048 MB), disk, and forwards
 identical, and let the phone cool / close heavy apps between runs.
 
 ```bash
@@ -163,16 +182,19 @@ time docker run --rm hello-world   # first run (pull)
 time docker run --rm hello-world   # second run (cached)
 ```
 
-Fill in and compare against the baseline. More vCPUs can help parallel
-guest work, but under TCG they also contend for the phone's real
-cores — measurement decides, not assumption.
+Results (2026-12-31, author's phone, 2048 MB, bridge):
 
-| Measurement | -smp 2 (baseline) | -smp 4 |
+| Measurement | -smp 2 | -smp 4 |
 |---|---|---|
+| `docker run --rm hello-world` first run after boot | not measured | **127 s (2m7s)** |
+| `docker run --rm hello-world` first run (with pull) | 97 s (1m37s) | not measured |
+| `docker run --rm hello-world` cached | 50 s (single sample) | 60.6 s, 58.1 s, 58.7 s |
 | Boot: QEMU start → `login:` prompt | ___ s | ___ s |
-| `docker run --rm hello-world` first run (pull) | 97 s | ___ s |
-| `docker run --rm hello-world` second run (cached) | 50 s | ___ s |
 | `curl http://127.0.0.1:8080/` from phone | ___ s | ___ s |
+
+Conclusion: no speedup from 4 vCPUs; app defaults to `-smp 2`. Note
+the first-after-boot penalty (127 s vs ~59 s cached at `-smp 4`) —
+that, not the vCPU count, is what timeouts must allow for.
 
 ## Comparison test B: `--network=host` vs bridge `-p 8080:80`
 

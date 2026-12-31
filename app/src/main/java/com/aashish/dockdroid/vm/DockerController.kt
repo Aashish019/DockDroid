@@ -32,24 +32,37 @@ class DockerController(
      * [DockerTimeouts.SSH_CONNECT_MS] inside that budget so a dead guest
      * fails fast while a slow-but-alive command gets the full budget.
      * [operation] is the human label used in the timeout message.
+     *
+     * If [firstCommandAllowance] is set and no user Docker command has
+     * succeeded yet this boot, the budget is extended by
+     * [DockerTimeouts.FIRST_COMMAND_EXTRA_MS] (first command after boot
+     * measured at 127s vs ~59s cached). The allowance is consumed only
+     * by a successful (exit 0) command. The readiness probe and
+     * poweroff opt out: the probe must not consume it (READY requires
+     * a successful probe, so counting it would disable the allowance
+     * for every real command), and poweroff is not a Docker command.
      */
     suspend fun exec(
         command: String,
         timeoutMs: Int = DockerTimeouts.DEFAULT_MS,
         operation: String = "the Docker command",
+        firstCommandAllowance: Boolean = true,
     ): SshResult =
         withContext(Dispatchers.IO) {
-            val deadline = System.currentTimeMillis() + timeoutMs
+            val firstCommand =
+                firstCommandAllowance && firstCommandTracker.isFirstCommand()
+            val budgetMs = DockerTimeouts.budgetMs(timeoutMs, firstCommand)
+            val deadline = System.currentTimeMillis() + budgetMs
             fun remainingMs(): Int =
                 (deadline - System.currentTimeMillis()).coerceAtLeast(1).toInt()
             fun connectBudgetMs(): Int =
                 minOf(DockerTimeouts.SSH_CONNECT_MS, remainingMs())
             val session = try {
-                connect(connectBudgetMs(), timeoutMs)
+                connect(connectBudgetMs(), budgetMs)
             } catch (e: Exception) {
                 if (System.currentTimeMillis() > deadline) {
                     throw SshTimeoutException(
-                        DockerTimeouts.timeoutMessage(operation, timeoutMs)
+                        DockerTimeouts.timeoutMessage(operation, budgetMs, firstCommand)
                     )
                 }
                 throw e
@@ -66,14 +79,22 @@ class DockerController(
                     if (System.currentTimeMillis() > deadline) {
                         channel.disconnect()
                         throw SshTimeoutException(
-                            DockerTimeouts.timeoutMessage(operation, timeoutMs)
+                            DockerTimeouts.timeoutMessage(operation, budgetMs, firstCommand)
                         )
                     }
                     Thread.sleep(50)
                 }
                 val exit = channel.exitStatus
                 channel.disconnect()
-                SshResult(exit, stdout.toString("UTF-8"), stderr.toString("UTF-8"))
+                val result =
+                    SshResult(exit, stdout.toString("UTF-8"), stderr.toString("UTF-8"))
+                // Only a successful user Docker command consumes the
+                // first-command allowance; failure/timeout leaves the
+                // guest cold, so the next attempt keeps the extra.
+                if (firstCommandAllowance && result.ok) {
+                    firstCommandTracker.markSucceeded()
+                }
+                result
             } finally {
                 session.disconnect()
             }
@@ -115,6 +136,9 @@ class DockerController(
             "docker info --format '{{.ServerVersion}}'",
             timeoutMs = DockerTimeouts.READY_PROBE_MS,
             operation = "Docker readiness check",
+            // Must not consume the first-command allowance: READY is
+            // only reached after this succeeds.
+            firstCommandAllowance = false,
         ).ok
     } catch (e: Exception) {
         false
@@ -195,9 +219,22 @@ class DockerController(
         "sudo poweroff",
         timeoutMs = DockerTimeouts.POWEROFF_MS,
         operation = "guest poweroff",
+        firstCommandAllowance = false,
     )
 
     companion object {
+        /**
+         * Shared across instances: the service (readiness polling) and
+         * the ViewModel (user actions) each own a DockerController,
+         * but "first command this boot" is a property of the guest,
+         * not of either controller. The service resets it on VM start
+         * and on cleanup after exit.
+         */
+        private val firstCommandTracker = FirstCommandTracker()
+
+        /** New boot / VM stopped: next user command is "first" again. */
+        fun resetFirstCommandAllowance() = firstCommandTracker.reset()
+
         /**
          * Build the `docker run -d` deploy command. Pure, unit-tested.
          *

@@ -227,14 +227,18 @@ installs the fw_cfg key as `~docker/.ssh/authorized_keys`. Details:
 
 - **Performance**: TCG emulation on unrooted phones is slow; Docker image
   pulls and builds inside the guest will be painful. KVM devices are the
-  exception, not the rule. Measured on the author's phone (2 vCPU,
-  2048 MB): `docker run --rm hello-world` 1m37s with pull, 50s cached.
-  The app treats container actions as slow: generous per-operation SSH
-  timeouts (ps/logs 90s, start/stop 180s, restart 240s, deploy/compose
-  600s), progress with elapsed time, and buttons disabled (plus a
-  ViewModel guard) so double taps cannot launch duplicate commands.
-  `-smp 4` is the default; `docs/MEASUREMENTS.md` has the baseline and
-  the `-smp 4` / `--network=host` comparison protocol. Deploy offers
+  exception, not the rule. Measured on the author's phone (2048 MB,
+  bridge): at 2 vCPUs `docker run --rm hello-world` took 1m37s with
+  pull and 50s cached (single sample); at 4 vCPUs the first run after
+  boot took 2m7s, then ~59s cached — no speedup, so `-smp 2` is the
+  default. The first command after boot is much slower than later
+  ones, so it gets +180s on top of its normal timeout. The app treats
+  container actions as slow: generous per-operation SSH timeouts
+  (ps/logs 90s, start/stop 180s, restart 240s, deploy/compose 600s),
+  progress with elapsed time, and buttons disabled (plus a ViewModel
+  guard) so double taps cannot launch duplicate commands.
+  `docs/MEASUREMENTS.md` has the baseline, the `-smp` comparison
+  results, and the `--network=host` comparison protocol. Deploy offers
   bridge `-p 8080:80` (default) or `--network=host` (container must
   itself listen on guest 8080).
 - **Battery/heat**: a running VM + WakeLock drains battery. The WakeLock

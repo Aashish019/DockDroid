@@ -4,6 +4,7 @@ import com.aashish.dockdroid.vm.BusyAction
 import com.aashish.dockdroid.vm.DockerController
 import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.DockerTimeouts
+import com.aashish.dockdroid.vm.FirstCommandTracker
 import com.aashish.dockdroid.vm.InFlightActions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +33,66 @@ class SlowActionsTest {
         assertTrue(msg.contains("180s"))
         assertTrue(msg.contains("docker start nginx"))
         assertTrue(msg.contains("emulation"))
+    }
+
+    @Test
+    fun `first command after boot gets extended budget`() {
+        // Measured first-after-boot hello-world: 127s vs ~59s cached.
+        // Base ps/logs budgets (90s) are below 127s, so the first
+        // command must clear it with headroom; later commands use base.
+        assertTrue(DockerTimeouts.FIRST_COMMAND_EXTRA_MS >= 120_000)
+        assertEquals(
+            DockerTimeouts.LIST_MS + DockerTimeouts.FIRST_COMMAND_EXTRA_MS,
+            DockerTimeouts.budgetMs(DockerTimeouts.LIST_MS, firstCommand = true),
+        )
+        assertEquals(
+            DockerTimeouts.LIST_MS,
+            DockerTimeouts.budgetMs(DockerTimeouts.LIST_MS, firstCommand = false),
+        )
+        assertTrue(
+            DockerTimeouts.budgetMs(DockerTimeouts.LIST_MS, true) > 127_000
+        )
+        assertTrue(
+            DockerTimeouts.budgetMs(DockerTimeouts.START_MS, true) >
+                DockerTimeouts.budgetMs(DockerTimeouts.START_MS, false)
+        )
+        assertEquals(
+            DockerTimeouts.DEPLOY_MS + DockerTimeouts.FIRST_COMMAND_EXTRA_MS,
+            DockerTimeouts.budgetMs(DockerTimeouts.DEPLOY_MS, firstCommand = true),
+        )
+        // One readiness probe tolerates a ~2-minute first response.
+        assertTrue(DockerTimeouts.READY_PROBE_MS >= 120_000)
+    }
+
+    @Test
+    fun `first command tracker lifecycle`() {
+        val tracker = FirstCommandTracker()
+        assertTrue(tracker.isFirstCommand())
+        // Still first until a command actually succeeds (failure and
+        // timeout paths simply never call markSucceeded).
+        assertTrue(tracker.isFirstCommand())
+        tracker.markSucceeded()
+        assertFalse(tracker.isFirstCommand())
+        tracker.markSucceeded()
+        assertFalse(tracker.isFirstCommand())
+        // VM stop/start resets: next boot is cold again.
+        tracker.reset()
+        assertTrue(tracker.isFirstCommand())
+    }
+
+    @Test
+    fun `first command timeout message mentions cold boot`() {
+        val first = DockerTimeouts.timeoutMessage(
+            "docker ps (list containers)",
+            DockerTimeouts.budgetMs(DockerTimeouts.LIST_MS, true),
+            firstCommand = true,
+        )
+        assertTrue(first.contains("first Docker command after boot"))
+        assertTrue(first.contains("270s"))
+        val later = DockerTimeouts.timeoutMessage(
+            "docker ps (list containers)", DockerTimeouts.LIST_MS,
+        )
+        assertFalse(later.contains("first Docker command"))
     }
 
     @Test

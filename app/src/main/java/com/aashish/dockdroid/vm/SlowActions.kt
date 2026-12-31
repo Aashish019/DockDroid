@@ -4,19 +4,46 @@ package com.aashish.dockdroid.vm
  * Timeouts for SSH/Docker operations against the emulated guest.
  *
  * Sized from the author's phone measurements (2026-12-31, aarch64,
- * 2 vCPU, 2048 MB, Termux, TCG): `docker run --rm hello-world` took
- * 1m37s on first run (with pull) and 50s cached. A cached trivial
- * container taking 50s means even "simple" actions need minutes of
- * headroom, and the old 30s default could kill a healthy-but-slow
- * command. These are deliberately generous; the UI shows progress and
- * elapsed time instead of pretending actions are instant.
+ * 2048 MB, Termux, TCG, bridge network): at 2 vCPU,
+ * `docker run --rm hello-world` took 1m37s on first run (with pull)
+ * and 50s cached (single sample). At 4 vCPUs the first run after boot
+ * took 2m7s, then 60.6s / 58.1s / 58.7s cached — no speedup from
+ * 4 vCPUs, so the app defaults to 2 (see VmConfig). A cached trivial
+ * container taking ~50-60s means even "simple" actions need minutes
+ * of headroom, and the old 30s default could kill a healthy-but-slow
+ * command. The first command after boot is much slower again (127s
+ * vs ~59s cached), so it gets [FIRST_COMMAND_EXTRA_MS] on top of its
+ * normal budget. These are deliberately generous; the UI shows
+ * progress and elapsed time instead of pretending actions are instant.
  */
 object DockerTimeouts {
     /** Cap for SSH session/channel connect, inside the overall budget. */
     const val SSH_CONNECT_MS = 30_000
 
-    /** Readiness probe; repeated by the service poller, so shorter. */
-    const val READY_PROBE_MS = 45_000
+    /**
+     * Readiness probe (`docker info`). Repeated by the service poller
+     * for as long as QEMU is alive, so one probe timing out never
+     * declares failure — but a single probe still gets 120s so a
+     * ~2-minute first Docker response after boot can succeed in one
+     * attempt instead of being cut off and retried (each retry adds
+     * SSH + daemon load to an already struggling guest). A guest that
+     * is not up yet still fails fast: the SSH connect inside this
+     * budget is capped at [SSH_CONNECT_MS], and a refused forwarded
+     * port returns immediately.
+     */
+    const val READY_PROBE_MS = 120_000
+
+    /**
+     * Extra budget for the first user Docker command after boot.
+     * Measured: first hello-world run after boot 127s vs ~59s for
+     * subsequent cached runs at 4 vCPUs — cold daemon/containerd/page
+     * cache roughly doubles even a trivial command, and the base
+     * budgets for ps/logs (90s) are below that 127s. +180s covers the
+     * observed first-command penalty with headroom for slower phones
+     * and for a first deploy that also pulls. See
+     * [FirstCommandTracker] for what counts as "first".
+     */
+    const val FIRST_COMMAND_EXTRA_MS = 180_000
 
     /** `docker ps` — read-only, but the daemon may be busy emulating. */
     const val LIST_MS = 90_000
@@ -45,12 +72,60 @@ object DockerTimeouts {
     /** Default for any other exec. */
     const val DEFAULT_MS = 90_000
 
+    /** Overall budget for [baseMs], extended for the first command. */
+    fun budgetMs(baseMs: Int, firstCommand: Boolean): Int =
+        baseMs + if (firstCommand) FIRST_COMMAND_EXTRA_MS else 0
+
     /** Clear timeout wording: what, how long, and that guest may finish. */
-    fun timeoutMessage(operation: String, timeoutMs: Int): String =
+    fun timeoutMessage(
+        operation: String,
+        timeoutMs: Int,
+        firstCommand: Boolean = false,
+    ): String =
         "Timed out after ${timeoutMs / 1000}s waiting for $operation. " +
+            (if (firstCommand) {
+                "This was the first Docker command after boot, which is " +
+                    "much slower than later ones (cold caches under " +
+                    "emulation). "
+            } else "") +
             "The guest is very slow under emulation and may still finish " +
             "in the background — refresh the Containers tab in a minute " +
             "before retrying."
+}
+
+/**
+ * Tracks whether any user Docker command has succeeded since the VM
+ * was started, so the first one can get
+ * [DockerTimeouts.FIRST_COMMAND_EXTRA_MS].
+ *
+ * The readiness probe deliberately does NOT consume the allowance:
+ * the VM only becomes READY after a probe succeeds, so counting the
+ * probe would mean no user command ever qualified — and `docker info`
+ * answering does not warm the container start/ps paths anyway.
+ * A command that fails or times out also does not consume it: the
+ * guest is presumably still cold (and may still be finishing that
+ * command in the background), so the next attempt keeps the extra.
+ *
+ * Reset on VM start and on cleanup after exit, so each boot gets a
+ * fresh first-command allowance. Pure/thread-safe, unit-testable.
+ */
+class FirstCommandTracker {
+    private var succeeded = false
+
+    /** True until the first successful user Docker command this boot. */
+    @Synchronized
+    fun isFirstCommand(): Boolean = !succeeded
+
+    @Synchronized
+    fun markSucceeded() {
+        succeeded = true
+    }
+
+    /** New boot (or VM stopped): the next command is "first" again. */
+    @Synchronized
+    fun reset() {
+        succeeded = false
+    }
 }
 
 /**

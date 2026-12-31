@@ -5,13 +5,15 @@ import java.io.File
 /** Static configuration for the guest. Kept in one place on purpose. */
 data class VmConfig(
     /**
-     * QEMU `-smp` value. Default 4. The author's phone baseline was
-     * measured at 2 vCPU (hello-world pull 1m37s, cached 50s);
-     * docs/MEASUREMENTS.md has the -smp 4 comparison protocol. Keep 4
-     * until measurements say otherwise — more vCPUs help parallel
-     * guest work but contend for phone cores under TCG.
+     * QEMU `-smp` value. Default 2, measured on the author's phone
+     * (2026-12-31, 2048 MB, bridge): at 2 vCPUs hello-world took
+     * 1m37s with pull and 50s cached (single sample); at 4 vCPUs the
+     * first run after boot took 2m7s, then 60.6s / 58.1s / 58.7s
+     * cached. 4 vCPUs gave no speedup — under TCG the extra vCPU
+     * threads just contend for the phone's real cores — so the
+     * default is 2. See docs/MEASUREMENTS.md.
      */
-    val vcpus: Int = 4,
+    val vcpus: Int = 2,
     val ramMb: Int = 2048,
     val sshHostPort: Int = 2222,
     val sshGuestPort: Int = 22,

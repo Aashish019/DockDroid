@@ -45,7 +45,7 @@ class QmpAndQemuCommandTest {
         assertTrue(joined.contains("-machine virt"))
         assertTrue(joined.contains("-accel tcg,thread=multi"))
         assertTrue(joined.contains("-cpu max"))
-        assertTrue(joined.contains("-smp 4"))
+        assertTrue(joined.contains("-smp 2")) // measured: 4 vCPUs gave no speedup
         assertTrue(joined.contains("-m 2048"))
         // Host forwards bind loopback ONLY — never all interfaces, or
         // guest SSH/Docker ports would be exposed to the LAN.
