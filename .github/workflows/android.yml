@@ -12,17 +12,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses and install packages
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0"
 
-      # No gradle-wrapper.jar is committed yet, so CI installs Gradle
-      # directly. Once `gradle wrapper` has been run locally and committed,
-      # this step can be dropped in favour of ./gradlew.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -31,8 +31,6 @@ jobs:
       - name: Unit tests
         run: gradle :app:testDebugUnitTest --stacktrace
 
-      # The APK builds WITHOUT QEMU binaries / the Alpine image: those are
-      # runtime assets, and the app shows a setup-missing state without them.
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace
 
