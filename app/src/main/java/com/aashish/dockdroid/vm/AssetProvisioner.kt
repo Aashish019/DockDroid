@@ -33,6 +33,7 @@ class AssetProvisioner(private val context: Context, private val paths: VmPaths)
             diskImageBytes = if (paths.diskImage.exists()) paths.diskImage.length() else 0,
             bundledImageAssetPresent = assetPresent,
             sshKeyPresent = paths.sshPrivateKey.exists(),
+            firmwarePresent = paths.firmware.exists() && paths.firmware.length() > 0,
         )
     }
 
@@ -60,7 +61,9 @@ class AssetProvisioner(private val context: Context, private val paths: VmPaths)
                 }
 
                 val tmp = File(paths.vmDir, "alpine.qcow2.tmp")
+                tmp.delete() // leftovers from a previously killed extraction
                 var consumed = 0L
+                try {
                 context.assets.open(ASSET_NAME).use { raw ->
                     val counting = CountingInputStream(BufferedInputStream(raw)) { n ->
                         consumed += n
@@ -78,6 +81,11 @@ class AssetProvisioner(private val context: Context, private val paths: VmPaths)
                 if (!tmp.renameTo(paths.diskImage)) {
                     tmp.copyTo(paths.diskImage, overwrite = true)
                     tmp.delete()
+                }
+                } catch (e: Exception) {
+                    // Never leave a partial image behind to confuse setup.
+                    tmp.delete()
+                    throw e
                 }
                 onProgress(1f)
                 paths.diskImage

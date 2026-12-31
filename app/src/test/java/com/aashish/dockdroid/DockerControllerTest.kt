@@ -54,5 +54,13 @@ class DockerControllerTest {
             "ghcr.io/aashish019/my-app:latest",
             DockerController.validatedImageRef("ghcr.io/aashish019/my-app:latest"),
         )
+        assertEquals(
+            "localhost:5000/my-app:v1.2",
+            DockerController.validatedImageRef("localhost:5000/my-app:v1.2"),
+        )
+        assertEquals(
+            "nginx:alpine",
+            DockerController.validatedImageRef("nginx:alpine"),
+        )
     }
 }

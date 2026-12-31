@@ -13,7 +13,9 @@
 #      (Docker Engine + Compose plugin + OpenSSH + docker user + your key).
 #   3. Shut down cleanly, compress with qemu-img + xz into app assets.
 #
-# Prerequisites: qemu-system-aarch64, qemu-img, xz, ssh, curl on the host.
+# Prerequisites: qemu-system-aarch64, qemu-img, xz, ssh, curl on the host,
+# plus edk2 UEFI firmware for aarch64 (QEMU_EFI.fd) — the virt machine
+# cannot boot a disk image without firmware.
 # Usage:
 #   SSH_PUBKEY_FILE=~/.ssh/alpine_vm.pub ./scripts/build-alpine-image.sh
 set -euo pipefail
@@ -62,6 +64,7 @@ cat <<EOF
 Boot the image once to provision it:
 
   qemu-system-aarch64 -machine virt -cpu max -smp 4 -m 2048 \\
+    -bios /path/to/QEMU_EFI.fd \\
     -drive file=$WORK_DIR/alpine-docker-aarch64.qcow2,if=virtio,format=qcow2 \\
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \\
     -device virtio-net-pci,netdev=net0 -nographic

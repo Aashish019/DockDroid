@@ -51,6 +51,15 @@ object QemuCommand {
             }
             addAll(listOf("-smp", config.vcpus.toString()))
             addAll(listOf("-m", config.ramMb.toString()))
+            // The aarch64 `virt` machine has no built-in firmware: without
+            // UEFI (edk2) it cannot boot from the disk image. Use the
+            // firmware file when supplied (see VmPaths.firmware / README).
+            if (paths.firmware.exists()) {
+                addAll(listOf("-bios", paths.firmware.absolutePath))
+            }
+            // Entropy for the guest (SSH host keys, TLS) — without it a
+            // headless guest can stall waiting for randomness.
+            addAll(listOf("-device", "virtio-rng-pci"))
             addAll(
                 listOf(
                     "-drive",

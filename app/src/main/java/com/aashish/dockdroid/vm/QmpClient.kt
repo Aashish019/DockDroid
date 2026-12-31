@@ -28,6 +28,9 @@ class QmpClient(private val socketFile: File) {
         withContext(Dispatchers.IO) {
             withTimeout(TIMEOUT_MS) {
                 LocalSocket().use { socket ->
+                    // Blocking reads ignore coroutine timeouts, so the
+                    // socket itself needs a read timeout too.
+                    socket.soTimeout = TIMEOUT_MS.toInt()
                     socket.connect(
                         LocalSocketAddress(
                             socketFile.absolutePath,

@@ -80,6 +80,12 @@ class QemuVmService : Service() {
     private fun startVm() {
         if (qemuProcess?.isAlive == true) return
 
+        // We were started with startForegroundService(), so we MUST call
+        // startForeground() promptly even on the setup-missing path —
+        // otherwise Android kills us with
+        // ForegroundServiceDidNotStartInTimeException.
+        startForegroundWithNotification("Starting Alpine VM…")
+
         val setup = AssetProvisioner(this, paths).checkSetup()
         VmRepository.update { it.copy(setup = setup) }
         if (!setup.canStart) {
@@ -92,11 +98,11 @@ class QemuVmService : Service() {
                     append("See README 'Supplying QEMU + the Alpine image'.")
                 }
             )
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
-        startForegroundWithNotification("Starting Alpine VM…")
         acquireWakeLock()
         VmRepository.setStatus(VmStatus.STARTING, "Launching QEMU…")
 
@@ -107,7 +113,12 @@ class QemuVmService : Service() {
                 paths.pidFile.delete()
 
                 val kvm = QemuCommand.isKvmUsable()
-                val command = QemuCommand.build(paths, config, kvmAvailable = kvm)
+                // Port forwards saved while the VM was stopped apply now.
+                val extraForwards = VmRepository.state.value.portForwards
+                    .filter { !it.builtIn }
+                val command = QemuCommand.build(
+                    paths, config, kvmAvailable = kvm, extraForwards = extraForwards,
+                )
                 appendLog("Starting: ${command.joinToString(" ")}")
                 appendLog(
                     if (kvm) "Accelerator: KVM (hardware virtualisation)"
@@ -187,10 +198,13 @@ class QemuVmService : Service() {
         statsJob?.cancel()
         qemuProcess = null
         releaseWakeLock()
-        VmRepository.update {
-            it.copy(
-                status = VmStatus.STOPPED,
-                message = "VM is stopped.",
+        VmRepository.update { current ->
+            // Preserve an ERROR status/message set by the exit watcher or a
+            // failed start; only a clean stop becomes STOPPED here.
+            val keepError = current.status == VmStatus.ERROR
+            current.copy(
+                status = if (keepError) VmStatus.ERROR else VmStatus.STOPPED,
+                message = if (keepError) current.message else "VM is stopped.",
                 containers = emptyList(),
                 stats = VmStats(),
             )
@@ -287,6 +301,7 @@ class QemuVmService : Service() {
         )
     }
 
+    @Synchronized
     private fun appendLog(line: String) {
         try {
             paths.qemuLog.appendText(line + "\n")
@@ -391,9 +406,15 @@ class QemuVmService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, QemuVmService::class.java).setAction(ACTION_STOP)
-            )
+            try {
+                context.startService(
+                    Intent(context, QemuVmService::class.java).setAction(ACTION_STOP)
+                )
+            } catch (e: IllegalStateException) {
+                // Background-start restriction: the service is not running
+                // (or Android refused the start). Nothing to stop.
+                VmRepository.setStatus(VmStatus.STOPPED, "VM is stopped.")
+            }
         }
     }
 }

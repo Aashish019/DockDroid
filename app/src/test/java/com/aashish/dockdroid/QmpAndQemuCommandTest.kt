@@ -65,6 +65,33 @@ class QmpAndQemuCommandTest {
     }
 
     @Test
+    fun `firmware bios flag added when firmware file exists`() {
+        val paths = fakePaths()
+        paths.firmware.parentFile?.mkdirs()
+        paths.firmware.writeBytes(byteArrayOf(1, 2, 3))
+        try {
+            val cmd = QemuCommand.build(paths, kvmAvailable = false)
+            assertTrue(cmd.joinToString(" ").contains("-bios"))
+            assertTrue(cmd.joinToString(" ").contains("QEMU_EFI.fd"))
+            assertTrue(cmd.contains("virtio-rng-pci"))
+        } finally {
+            paths.firmware.delete()
+        }
+        val without = QemuCommand.build(paths, kvmAvailable = false)
+        assertFalse(without.contains("-bios"))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `port forward rejects bad protocol`() {
+        PortForward(8080, 80, protocol = "tcp;id")
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `port forward rejects out of range port`() {
+        PortForward(70000, 80)
+    }
+
+    @Test
     fun `extra forwards are added to netdev`() {
         val cmd = QemuCommand.build(
             fakePaths(),

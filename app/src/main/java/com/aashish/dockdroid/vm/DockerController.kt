@@ -148,8 +148,13 @@ class DockerController(
         private const val DEFAULT_TIMEOUT_MS = 30_000
 
         private val CONTAINER_REF = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
-        private val IMAGE_REF =
-            Regex("^[a-z0-9]+([._/-][a-z0-9]+)*(:[a-zA-Z0-9_.-]+)?(@sha256:[a-f0-9]{64})?$")
+        // [registry[:port]/]repository[:tag][@sha256:digest]
+        private val IMAGE_REF = Regex(
+            "^([a-z0-9.-]+(:[0-9]{1,5})?/)?" +
+                "[a-z0-9]+([._/-][a-z0-9]+)*" +
+                "(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?" +
+                "(@sha256:[a-f0-9]{64})?$"
+        )
 
         fun validatedContainerRef(value: String): String {
             require(CONTAINER_REF.matches(value)) { "Invalid container name/id: $value" }

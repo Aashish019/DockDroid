@@ -29,6 +29,14 @@ class VmPaths(filesDir: File, nativeLibraryDir: String) {
     val sshPrivateKey: File = File(sshDir, "id_ed25519")
     val sshKnownHosts: File = File(sshDir, "known_hosts")
 
+    /**
+     * UEFI firmware (edk2 / QEMU_EFI.fd) for the aarch64 `virt` machine.
+     * Without firmware (or a direct -kernel boot) QEMU cannot boot a
+     * disk image at all — the guest would sit at a blank console. The
+     * firmware file is supplied alongside QEMU; see README.
+     */
+    val firmware: File = File(vmDir, "QEMU_EFI.fd")
+
     // QEMU ships as "libraries" so Android extracts them to nativeLibraryDir,
     // one of the few places SELinux allows executing binaries from.
     val qemuBinary: File = File(nativeLibraryDir, "libqemu-system-aarch64.so")
@@ -56,6 +64,7 @@ data class SetupCheck(
     val diskImageBytes: Long = 0,
     val bundledImageAssetPresent: Boolean = false,
     val sshKeyPresent: Boolean = false,
+    val firmwarePresent: Boolean = false,
 ) {
     val canStart: Boolean get() = qemuBinaryPresent && diskImagePresent
 }
@@ -74,7 +83,15 @@ data class PortForward(
     val protocol: String = "tcp",
     /** true for the two forwards baked into the QEMU command line at boot. */
     val builtIn: Boolean = false,
-)
+) {
+    init {
+        // These values end up in QEMU/HMP command strings; keep them sane
+        // at construction so no caller can smuggle in extra syntax.
+        require(hostPort in 1..65535) { "hostPort out of range: $hostPort" }
+        require(guestPort in 1..65535) { "guestPort out of range: $guestPort" }
+        require(protocol == "tcp" || protocol == "udp") { "protocol must be tcp or udp" }
+    }
+}
 
 data class DockerContainer(
     val id: String,

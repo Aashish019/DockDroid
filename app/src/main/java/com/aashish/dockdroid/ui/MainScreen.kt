@@ -17,7 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -41,7 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,8 +59,8 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun MainScreen(vm: VmViewModel = viewModel()) {
-    val state by vm.state.collectAsState()
-    val snackbar by vm.snackbar.collectAsState()
+    val state by vm.state.collectAsStateWithLifecycle()
+    val snackbar by vm.snackbar.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     var tab by remember { mutableIntStateOf(0) }
 
@@ -82,7 +82,7 @@ fun MainScreen(vm: VmViewModel = viewModel()) {
                 )
                 NavigationBarItem(
                     selected = tab == 1, onClick = { tab = 1 },
-                    icon = { Icon(Icons.Filled.List, contentDescription = null) },
+                    icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                     label = { Text("Containers") },
                 )
                 NavigationBarItem(
@@ -171,6 +171,7 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                 )
                 CheckRow("Bundled image asset (.qcow2.xz)", state.setup.bundledImageAssetPresent)
                 CheckRow("SSH private key (files/ssh/id_ed25519)", state.setup.sshKeyPresent)
+                CheckRow("UEFI firmware (files/vm/QEMU_EFI.fd)", state.setup.firmwarePresent)
 
                 state.provisionProgress?.let { progress ->
                     Spacer(Modifier.height(4.dp))
