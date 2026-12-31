@@ -160,8 +160,10 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 if (state.value.isRunning) {
-                    val reply = qmp.addHostForward(forward)
-                    if (reply.isNotBlank()) _snackbar.value = reply.trim()
+                    // Throws if QEMU rejects the forward; only persist
+                    // after QMP/HMP success so the saved list never
+                    // claims a forward that does not exist.
+                    qmp.addHostForward(forward)
                 }
                 VmRepository.update {
                     it.copy(portForwards = it.portForwards + forward)

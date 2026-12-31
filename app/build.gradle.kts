@@ -76,6 +76,12 @@ dependencies {
 
     // SSH client (maintained JSch fork) for talking to the guest on :2222.
     implementation("com.github.mwiede:jsch:0.2.21")
+    // Ed25519 for JSch: its jce SignatureEd25519 needs Java 15+, which
+    // Android does not have, so without BouncyCastle key auth with our
+    // id_ed25519 fails at runtime. JSch auto-detects BC on the classpath
+    // (com.jcraft.jsch.bc.*) — no provider registration needed. Costs
+    // several MB of APK; the alternative was switching to ECDSA keys.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // XZ decompression for the first-run alpine-*.qcow2.xz asset.
     implementation("org.tukaani:xz:1.10")
 

@@ -12,6 +12,13 @@ data class VmConfig(
     val webGuestPort: Int = 8080,
     /** User inside the Alpine guest. Key auth only — see docs/SSH.md. */
     val sshUser: String = "docker",
+    /**
+     * Resolver handed to the guest via slirp DHCP (dns= option). Pinned
+     * because slirp's default DNS forwarding to the host resolver is
+     * unreliable on Android. The guest image also writes this to
+     * /etc/resolv.conf.head as a fallback (scripts/provision-alpine.sh).
+     */
+    val guestDns: String = "1.1.1.1",
 ) {
     companion object {
         val DEFAULT = VmConfig()

@@ -45,7 +45,17 @@ class QemuVmService : Service() {
     private var qemuProcess: Process? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var statsJob: Job? = null
+    private var startJob: Job? = null
     private var startedAtMs: Long = 0
+
+    /**
+     * Set by stopVm(), cleared by startVm(). The start coroutine checks it
+     * before launching QEMU and again right after, so a Stop tapped while
+     * STARTING (before qemuProcess exists) is honoured instead of being
+     * silently dropped and leaving an orphan VM running.
+     */
+    @Volatile
+    private var stopRequested: Boolean = false
 
     private lateinit var paths: VmPaths
     private val config = VmConfig.DEFAULT
@@ -78,7 +88,8 @@ class QemuVmService : Service() {
     }
 
     private fun startVm() {
-        if (qemuProcess?.isAlive == true) return
+        if (qemuProcess?.isAlive == true || startJob?.isActive == true) return
+        stopRequested = false
 
         // We were started with startForegroundService(), so we MUST call
         // startForeground() promptly even on the setup-missing path —
@@ -106,7 +117,7 @@ class QemuVmService : Service() {
         acquireWakeLock()
         VmRepository.setStatus(VmStatus.STARTING, "Launching QEMU…")
 
-        scope.launch {
+        startJob = scope.launch {
             try {
                 // Stale sockets/pidfiles from a previous run confuse QMP.
                 paths.qmpSocket.delete()
@@ -125,6 +136,11 @@ class QemuVmService : Service() {
                     else "Accelerator: TCG (software emulation — expect it to be slow)"
                 )
 
+                if (stopRequested) {
+                    appendLog("Stop requested before QEMU launch; not starting.")
+                    cleanupAfterExit()
+                    return@launch
+                }
                 val process = ProcessBuilder(command)
                     .directory(paths.vmDir)
                     .redirectErrorStream(true)
@@ -134,6 +150,13 @@ class QemuVmService : Service() {
                     }
                     .start()
                 qemuProcess = process
+                if (stopRequested) {
+                    // Stop arrived while QEMU was launching; the stop
+                    // coroutine is waiting on startJob and will shut this
+                    // process down as soon as we return.
+                    appendLog("Stop requested during QEMU launch; shutting down.")
+                    return@launch
+                }
                 startedAtMs = System.currentTimeMillis()
                 VmRepository.update {
                     it.copy(
@@ -144,9 +167,13 @@ class QemuVmService : Service() {
                 }
                 updateNotification("Alpine VM running (${if (kvm) "KVM" else "TCG emulation"})")
 
-                launch { captureOutput(process) }
-                launch { watchProcessExit(process) }
-                launch { pollDockerReady() }
+                // Launched on `scope`, not as children of startJob:
+                // stopVm() joins startJob, and these run for the VM's
+                // whole lifetime — as children they would block that join
+                // (and therefore Stop) until QEMU exited on its own.
+                scope.launch { captureOutput(process) }
+                scope.launch { watchProcessExit(process) }
+                scope.launch { pollDockerReady() }
                 startStatsPolling()
             } catch (e: Exception) {
                 appendLog("Failed to start QEMU: ${e.message}")
@@ -157,6 +184,12 @@ class QemuVmService : Service() {
     }
 
     private suspend fun stopVm() {
+        stopRequested = true
+        // If QEMU is still launching, wait for the start coroutine to
+        // either abort (stopRequested check) or hand us a live process.
+        // Without this, Stop during STARTING found no process, cleaned
+        // up, and the VM then started anyway.
+        startJob?.join()
         val process = qemuProcess
         if (process == null || !process.isAlive) {
             cleanupAfterExit()
@@ -196,6 +229,7 @@ class QemuVmService : Service() {
 
     private fun cleanupAfterExit() {
         statsJob?.cancel()
+        startJob = null
         qemuProcess = null
         releaseWakeLock()
         VmRepository.update { current ->
@@ -237,26 +271,38 @@ class QemuVmService : Service() {
         cleanupAfterExit()
     }
 
-    /** Poll SSH until Docker answers, then flip RUNNING -> READY. */
+    /**
+     * Poll SSH until Docker answers, then flip RUNNING -> READY.
+     *
+     * Polls for as long as QEMU is alive: under TCG a boot can take far
+     * longer than any fixed attempt budget, and giving up meant a slow
+     * boot never reached READY even though Docker eventually came up.
+     * Interval backs off to a cap so a long boot is not hammered with an
+     * SSH attempt (15 s timeout each) every few seconds forever.
+     */
     private suspend fun pollDockerReady() {
         val docker = DockerController(paths, config)
-        // TCG boot can take minutes. Poll patiently, but not forever.
-        repeat(READY_POLL_ATTEMPTS) {
-            if (qemuProcess?.isAlive != true) return
+        var intervalMs = READY_POLL_INTERVAL_MS
+        var slowBootNoted = false
+        val deadlineForNote = System.currentTimeMillis() + SLOW_BOOT_NOTE_MS
+        while (qemuProcess?.isAlive == true && !stopRequested) {
             if (docker.isDockerReady()) {
                 VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
                 updateNotification("Alpine VM ready — Docker is up")
                 return
             }
-            delay(READY_POLL_INTERVAL_MS)
-        }
-        if (qemuProcess?.isAlive == true) {
-            VmRepository.update {
-                it.copy(
-                    message = "VM running, but Docker has not answered over SSH yet. " +
-                        "Under TCG this can take a long time; check the Logs tab."
-                )
+            if (!slowBootNoted && System.currentTimeMillis() > deadlineForNote) {
+                slowBootNoted = true
+                VmRepository.update {
+                    it.copy(
+                        message = "VM running, but Docker has not answered over SSH yet. " +
+                            "Under TCG this can take a long time; still checking. " +
+                            "See the Logs tab."
+                    )
+                }
             }
+            delay(intervalMs)
+            intervalMs = (intervalMs * 3 / 2).coerceAtMost(READY_POLL_MAX_INTERVAL_MS)
         }
     }
 
@@ -264,6 +310,11 @@ class QemuVmService : Service() {
         statsJob?.cancel()
         statsJob = scope.launch {
             while (isActive && qemuProcess?.isAlive == true) {
+                // The WakeLock is acquired with a timeout as a safety net;
+                // renew it here so it cannot expire under a VM that is
+                // still running (which would let the CPU sleep and freeze
+                // the guest). Released in cleanupAfterExit().
+                if (wakeLock?.isHeld != true) acquireWakeLock()
                 VmRepository.update { state ->
                     state.copy(stats = readStats(state.stats.accelerator))
                 }
@@ -373,7 +424,11 @@ class QemuVmService : Service() {
             "DockDroid:qemu",
         ).apply {
             setReferenceCounted(false)
-            // Bounded: a forgotten VM should not drain the battery forever.
+            // Bounded acquire as a safety net against a leaked lock; the
+            // stats loop renews it while QEMU is alive, and
+            // cleanupAfterExit() releases it on stop/exit. A running VM
+            // still drains battery — that is inherent to the feature and
+            // the persistent notification makes it visible.
             acquire(WAKELOCK_TIMEOUT_MS)
         }
     }
@@ -394,8 +449,9 @@ class QemuVmService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val SHUTDOWN_TIMEOUT_MS = 30_000L
         private const val WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours
-        private const val READY_POLL_ATTEMPTS = 60
         private const val READY_POLL_INTERVAL_MS = 5_000L
+        private const val READY_POLL_MAX_INTERVAL_MS = 30_000L
+        private const val SLOW_BOOT_NOTE_MS = 5 * 60 * 1000L
         private const val MAX_LOG_TAIL_CHARS = 32_000
 
         fun start(context: Context) {

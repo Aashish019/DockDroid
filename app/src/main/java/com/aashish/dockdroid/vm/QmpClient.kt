@@ -59,14 +59,12 @@ class QmpClient(private val socketFile: File) {
      * Dynamic port forwarding without rebooting. hostfwd_add/remove are HMP
      * (human monitor) commands, reached through QMP's human-monitor-command.
      */
-    suspend fun addHostForward(forward: PortForward): String {
-        val hmp = "hostfwd_add net0 ${forward.protocol}::${forward.hostPort}-:${forward.guestPort}"
-        return humanMonitor(hmp)
+    suspend fun addHostForward(forward: PortForward) {
+        interpretHostFwdReply(humanMonitor(hostFwdAddCommand(forward)))
     }
 
-    suspend fun removeHostForward(forward: PortForward): String {
-        val hmp = "hostfwd_remove net0 ${forward.protocol}::${forward.hostPort}"
-        return humanMonitor(hmp)
+    suspend fun removeHostForward(forward: PortForward) {
+        interpretHostFwdReply(humanMonitor(hostFwdRemoveCommand(forward)))
     }
 
     private suspend fun humanMonitor(commandLine: String): String {
@@ -105,6 +103,30 @@ class QmpClient(private val socketFile: File) {
 
     companion object {
         private const val TIMEOUT_MS = 10_000L
+
+        /**
+         * HMP commands for dynamic forwards. Pure helpers, unit-tested.
+         * The host side binds 127.0.0.1 explicitly — an unqualified
+         * hostfwd listens on ALL interfaces and would expose the guest
+         * port to the LAN. Must match the boot-time forwards in
+         * [QemuCommand], or hostfwd_remove will not find the rule.
+         */
+        fun hostFwdAddCommand(forward: PortForward): String =
+            "hostfwd_add net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}-:${forward.guestPort}"
+
+        fun hostFwdRemoveCommand(forward: PortForward): String =
+            "hostfwd_remove net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}"
+
+        /**
+         * HMP has no structured errors: hostfwd_add/remove print nothing
+         * on success and an error message (returned as the QMP "return"
+         * string) on failure. Treat any output as failure so callers do
+         * not persist a forward QEMU rejected. Pure, unit-tested.
+         */
+        fun interpretHostFwdReply(reply: String) {
+            val text = reply.trim()
+            if (text.isNotEmpty()) throw QmpException(text)
+        }
 
         /** Pure helper, unit-tested. */
         fun buildExecute(command: String, arguments: JSONObject? = null): JSONObject =

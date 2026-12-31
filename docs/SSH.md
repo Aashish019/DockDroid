@@ -1,8 +1,15 @@
 # SSH access to the guest
 
 The app talks to the Alpine guest over SSH at `127.0.0.1:2222` (QEMU
-hostfwd to guest port 22), as user `docker`, **key authentication only**.
+hostfwd to guest port 22, bound to loopback only), as user `docker`,
+**key authentication only**.
 There is deliberately no hardcoded password anywhere in this project.
+
+Ed25519 note: JSch's built-in Ed25519 needs Java 15+, which Android does
+not have, so the app bundles BouncyCastle (`bcprov-jdk18on`), which JSch
+auto-detects. Without it, `id_ed25519` auth would fail at runtime. This
+adds several MB to the APK; switching to ECDSA keys would avoid the
+dependency if size ever matters more than key type.
 
 ## Current design (manual provisioning)
 

@@ -20,7 +20,11 @@
 #   SSH_PUBKEY_FILE=~/.ssh/alpine_vm.pub ./scripts/build-alpine-image.sh
 set -euo pipefail
 
-ALPINE_BRANCH="${ALPINE_BRANCH:-v3.21}"     # pinned branch; bump deliberately
+# Pinned branch; bump deliberately. v3.21 reached end of support
+# 2026-11-01; v3.25 is the current stable (Dec 2026, supported to
+# 2028-11-01) and the only branch whose community repo (where Docker
+# lives) is maintained.
+ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
 DISK_SIZE="${DISK_SIZE:-8G}"
 WORK_DIR="${WORK_DIR:-$PWD/.alpine-build}"
 ASSETS_DIR="$PWD/app/src/main/assets"
@@ -34,7 +38,7 @@ cd "$WORK_DIR"
 # Alpine publishes generic aarch64 images under:
 #   https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/releases/aarch64/
 # The exact filename changes per point release (e.g.
-# generic_alpine-3.21.x-aarch64-uefi-cloudinit-r0.qcow2). Check the mirror
+# generic_alpine-3.25.x-aarch64-uefi-cloudinit-r0.qcow2). Check the mirror
 # listing and set ALPINE_IMAGE_URL to the real file. No checksum is
 # hard-coded: set ALPINE_IMAGE_SHA256 from the mirror's .sha256 file.
 : "${ALPINE_IMAGE_URL:?Set ALPINE_IMAGE_URL to the generic aarch64 qcow2 on the Alpine mirror}"
@@ -52,36 +56,44 @@ cp "$BASE_QCOW2" alpine-docker-aarch64.qcow2
 qemu-img resize alpine-docker-aarch64.qcow2 "$DISK_SIZE"
 
 # --- 2. First boot + provision ----------------------------------------------
-# The generic image expects cloud-init or a serial-console login to set up
-# the first user. Two honest options:
-#   a) Attach a cloud-init seed ISO (user-data with your SSH key + packages).
-#   b) Boot with -nographic, log in as root on the serial console (no
-#      password on the generic image), run setup-sshd / adduser manually,
-#      then run provision-alpine.sh.
-# This script prints the boot command and waits; provisioning over SSH is
-# automated once sshd is reachable on localhost:2222.
+# Provisioning runs AS ROOT. The previous flow SSHed in as user "docker"
+# and ran sudo before either the user or sudo existed — that cannot work.
+# Instead: log in as root on the serial console, give root a temporary
+# key-based SSH login, then provision over SSH as root. The provision
+# script disables root SSH login in sshd_config (effective next boot),
+# creates the docker user (unlocked for key auth), installs Docker, pins
+# guest DNS, and grows the root partition to the resized disk size.
 cat <<EOF
 Boot the image once to provision it:
 
   qemu-system-aarch64 -machine virt -cpu max -smp 4 -m 2048 \\
     -bios /path/to/QEMU_EFI.fd \\
     -drive file=$WORK_DIR/alpine-docker-aarch64.qcow2,if=virtio,format=qcow2 \\
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \\
-    -device virtio-net-pci,netdev=net0 -nographic
+    -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22 \\
+    -device virtio-net-pci,netdev=net0,romfile= -nographic
 
-Log in on the serial console, then inside the guest:
+Log in on the serial console as root (no password on the generic image),
+then inside the guest:
+
   setup-interfaces -a && rc-service networking start   # if needed
-  apk add openssh sudo
+  echo 'nameserver 1.1.1.1' > /etc/resolv.conf
+  apk add openssh
+  mkdir -p /root/.ssh && chmod 700 /root/.ssh
+  echo '$(cat "$SSH_PUBKEY_FILE")' > /root/.ssh/authorized_keys
+  chmod 600 /root/.ssh/authorized_keys
   rc-update add sshd && rc-service sshd start
-  adduser -D docker && addgroup docker docker
-  mkdir -p /home/docker/.ssh
-  echo '$(cat "$SSH_PUBKEY_FILE")' > /home/docker/.ssh/authorized_keys
-  chown -R docker:docker /home/docker/.ssh && chmod 700 /home/docker/.ssh
 
-Then from the host:
-  scp -P 2222 scripts/provision-alpine.sh docker@127.0.0.1:/tmp/
-  ssh -p 2222 docker@127.0.0.1 'sudo sh /tmp/provision-alpine.sh'
-  ssh -p 2222 docker@127.0.0.1 'sudo poweroff'
+(PermitRootLogin defaults to prohibit-password, so root key login works
+for this one provisioning session; provision-alpine.sh turns root login
+off for the shipped image.)
+
+Then from the host, provision AS ROOT (no sudo involved):
+
+  scp -P 2222 scripts/provision-alpine.sh "$SSH_PUBKEY_FILE" root@127.0.0.1:/tmp/
+  ssh -p 2222 root@127.0.0.1 \
+    'SSH_PUBKEY_FILE=/tmp/$(basename "$SSH_PUBKEY_FILE") sh /tmp/provision-alpine.sh'
+  ssh -p 2222 root@127.0.0.1 'docker info && docker compose version'
+  ssh -p 2222 root@127.0.0.1 'poweroff'
 
 Press Enter here only AFTER the guest has powered off cleanly.
 EOF

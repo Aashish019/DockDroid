@@ -23,6 +23,11 @@ Requirements for the binaries:
 - Must include user-mode networking (slirp) for `-netdev user,hostfwd=...`,
   virtio block/net devices, and the `virt` machine. A headless build
   (no GTK/SDL) is what we want.
+- QEMU data files (option ROMs such as `efi-virtio.rom`, keymaps) are
+  **not** required: the app passes `romfile=` on its virtio PCI devices
+  to disable the PXE ROM lookup, and boots from disk via edk2 firmware
+  (`files/vm/QEMU_EFI.fd`). If PXE/network boot is ever wanted, ship the
+  ROMs and pass `-L <dir>` instead.
 - QEMU is GPL-2.0 (with LGPL parts). If you distribute an APK containing
   QEMU, you must comply with those licences, including source availability.
   See `docs/LICENSING.md`.

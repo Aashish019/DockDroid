@@ -17,11 +17,11 @@ class QmpAndQemuCommandTest {
     fun `qmp execute message shape`() {
         val msg = QmpClient.buildExecute(
             "human-monitor-command",
-            JSONObject().put("command-line", "hostfwd_add net0 tcp::8081-:80"),
+            JSONObject().put("command-line", "hostfwd_add net0 tcp:127.0.0.1:8081-:80"),
         )
         assertEquals("human-monitor-command", msg.getString("execute"))
         assertEquals(
-            "hostfwd_add net0 tcp::8081-:80",
+            "hostfwd_add net0 tcp:127.0.0.1:8081-:80",
             msg.getJSONObject("arguments").getString("command-line"),
         )
     }
@@ -47,9 +47,16 @@ class QmpAndQemuCommandTest {
         assertTrue(joined.contains("-cpu max"))
         assertTrue(joined.contains("-smp 4"))
         assertTrue(joined.contains("-m 2048"))
-        assertTrue(joined.contains("hostfwd=tcp::2222-:22"))
-        assertTrue(joined.contains("hostfwd=tcp::8080-:8080"))
-        assertTrue(joined.contains("-device virtio-net-pci,netdev=net0"))
+        // Host forwards bind loopback ONLY — never all interfaces, or
+        // guest SSH/Docker ports would be exposed to the LAN.
+        assertTrue(joined.contains("hostfwd=tcp:127.0.0.1:2222-:22"))
+        assertTrue(joined.contains("hostfwd=tcp:127.0.0.1:8080-:8080"))
+        assertFalse(joined.contains("hostfwd=tcp::"))
+        // Guest DNS pinned (slirp default forwarding is unreliable on Android).
+        assertTrue(joined.contains("dns=1.1.1.1"))
+        // romfile= disables the PXE option ROM we do not ship.
+        assertTrue(joined.contains("-device virtio-net-pci,netdev=net0,romfile="))
+        assertTrue(joined.contains("-device virtio-rng-pci,romfile="))
         assertTrue(joined.contains("-qmp unix:"))
         assertTrue(cmd.contains("-nographic"))
         assertFalse(joined.contains("kvm"))
@@ -73,7 +80,7 @@ class QmpAndQemuCommandTest {
             val cmd = QemuCommand.build(paths, kvmAvailable = false)
             assertTrue(cmd.joinToString(" ").contains("-bios"))
             assertTrue(cmd.joinToString(" ").contains("QEMU_EFI.fd"))
-            assertTrue(cmd.contains("virtio-rng-pci"))
+            assertTrue(cmd.contains("virtio-rng-pci,romfile="))
         } finally {
             paths.firmware.delete()
         }
@@ -98,6 +105,32 @@ class QmpAndQemuCommandTest {
             kvmAvailable = false,
             extraForwards = listOf(PortForward(9000, 9000)),
         )
-        assertTrue(cmd.joinToString(" ").contains("hostfwd=tcp::9000-:9000"))
+        assertTrue(cmd.joinToString(" ").contains("hostfwd=tcp:127.0.0.1:9000-:9000"))
+    }
+
+    @Test
+    fun `dynamic hostfwd commands bind loopback`() {
+        val forward = PortForward(8081, 80)
+        assertEquals(
+            "hostfwd_add net0 tcp:127.0.0.1:8081-:80",
+            QmpClient.hostFwdAddCommand(forward),
+        )
+        assertEquals(
+            "hostfwd_remove net0 tcp:127.0.0.1:8081",
+            QmpClient.hostFwdRemoveCommand(forward),
+        )
+    }
+
+    @Test
+    fun `empty hmp hostfwd reply is success`() {
+        QmpClient.interpretHostFwdReply("")
+        QmpClient.interpretHostFwdReply("  \r\n")
+    }
+
+    @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
+    fun `non-empty hmp hostfwd reply is failure`() {
+        // HMP reports hostfwd errors as output text, not QMP errors;
+        // treating this as success saved forwards QEMU had rejected.
+        QmpClient.interpretHostFwdReply("Could not set up host forwarding rule")
     }
 }

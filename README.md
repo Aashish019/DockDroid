@@ -65,7 +65,15 @@ Key design decisions:
   places SELinux lets an unrooted app execute binaries from. Legacy JNI
   packaging is enabled so extraction actually happens.
 - **Foreground service** (`specialUse` type) + persistent notification +
-  bounded WakeLock keeps the VM alive across app switches.
+  WakeLock (renewed while the VM runs) keeps the VM alive across app
+  switches.
+- **Loopback-only forwards**: every hostfwd (built-in and dynamic) binds
+  `127.0.0.1`, never all interfaces, so guest SSH/Docker ports are not
+  exposed to the LAN. Guest DNS is pinned to `1.1.1.1` via slirp's `dns=`
+  option (the default host-resolver forwarding is unreliable on Android),
+  and virtio PCI devices use `romfile=` so QEMU does not look for an
+  `efi-virtio.rom` data file we do not ship (PXE boot is not used; edk2
+  boots from disk with its native virtio drivers).
 - **Clean shutdown first**: QMP `system_powerdown` (ACPI), wait, and only
   then `destroy()` / `destroyForcibly()`. Killing QEMU cold risks guest
   filesystem corruption.
@@ -145,7 +153,12 @@ an APK that contains it.
 Place `alpine-docker-aarch64.qcow2.xz` in `app/src/main/assets/`
 (see that folder's README). `scripts/build-alpine-image.sh` +
 `scripts/provision-alpine.sh` describe the flow: Alpine aarch64 generic
-image → boot once → install Docker Engine, Compose plugin, OpenSSH →
+image (pinned to **v3.25**, the current stable — v3.21 is end-of-life and
+Docker lives in the community repo, which is only maintained for the
+latest branch) → boot once → provision **as root** (serial console, then
+root SSH; no sudo-before-sudo-exists) → install Docker Engine, Compose
+plugin, OpenSSH, pin guest DNS, grow the root partition to the resized
+disk →
 create the `docker` user with your SSH public key → clean shutdown →
 compress. On first launch the app extracts it to `files/vm/alpine.qcow2`
 with a progress bar.
@@ -175,13 +188,15 @@ the app's private storage. Full details and the current provisioning gap:
 - **Performance**: TCG emulation on unrooted phones is slow; Docker image
   pulls and builds inside the guest will be painful. KVM devices are the
   exception, not the rule.
-- **Battery/heat**: a running VM + WakeLock drains battery. The WakeLock is
-  bounded to 4 hours; still, stop the VM when you are done.
+- **Battery/heat**: a running VM + WakeLock drains battery. The WakeLock
+  is renewed for as long as the VM runs (so the guest does not freeze
+  mid-session) and released on stop; stop the VM when you are done.
 - **Play Store**: `specialUse` foreground services need justification and
   may be rejected; bundling QEMU also brings GPL obligations. Sideloading /
   F-Droid-style distribution is the realistic path for now.
 - **Networking**: user-mode (slirp) NAT only. The guest can reach the
-  internet; inbound access is only via explicit host forwards.
+  internet; inbound access is only via explicit host forwards, all bound
+  to `127.0.0.1` on the phone.
 - **Terminal**: the Logs tab is a read-only console view for now. An
   interactive terminal (serial or SSH) is a planned next step; meanwhile
   SSH to `127.0.0.1:2222` from any terminal app.
