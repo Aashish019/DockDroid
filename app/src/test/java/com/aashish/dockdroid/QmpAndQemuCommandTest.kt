@@ -43,7 +43,7 @@ class QmpAndQemuCommandTest {
         val cmd = QemuCommand.build(fakePaths(), kvmAvailable = false)
         val joined = cmd.joinToString(" ")
         assertTrue(joined.contains("-machine virt"))
-        assertTrue(joined.contains("-accel tcg,thread=multi"))
+        assertTrue(joined.contains("-accel tcg,thread=multi,tb-size=256"))
         // cortex-a72, not max: measured cached hello-world 30.7s vs 50s
         // at 2 vCPUs on the author's phone.
         assertTrue(joined.contains("-cpu cortex-a72"))
@@ -59,6 +59,8 @@ class QmpAndQemuCommandTest {
         // Guest DNS is slirp's forwarder. A 1.1.1.1 pin timed out on
         // the author's phone (nginx pull, 2026-12-31); 10.0.2.3 worked.
         assertTrue(joined.contains("dns=10.0.2.3"))
+        assertTrue(joined.contains("guestfwd=tcp:10.0.2.100:53-tcp:127.0.0.1:5353"))
+        assertTrue(!joined.contains("restrict=on"))
         assertFalse(joined.contains("1.1.1.1"))
         // romfile= disables the PXE option ROM we do not ship.
         assertTrue(joined.contains("-device virtio-net-pci,netdev=net0,romfile="))

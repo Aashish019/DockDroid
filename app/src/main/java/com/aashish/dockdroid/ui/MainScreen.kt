@@ -6,7 +6,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -49,13 +53,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aashish.dockdroid.vm.DockerContainer
 import com.aashish.dockdroid.vm.DockerNetworkMode
+import com.aashish.dockdroid.vm.StatusLightColour
 import com.aashish.dockdroid.vm.VmStatus
+import com.aashish.dockdroid.vm.statusLight
 import com.aashish.dockdroid.vm.VmUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,7 +118,16 @@ fun MainScreen(vm: VmViewModel = viewModel()) {
                 .padding(padding)
                 .padding(16.dp),
         ) {
-            Text("DockDroid", style = MaterialTheme.typography.headlineSmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("DockDroid", style = MaterialTheme.typography.headlineSmall)
+                Spacer(Modifier.size(12.dp))
+                StatusDot(state.status)
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    statusLight(state.status).label,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
             Spacer(Modifier.height(12.dp))
             when (tab) {
                 0 -> DashboardTab(state, vm)
@@ -119,6 +139,32 @@ fun MainScreen(vm: VmViewModel = viewModel()) {
     }
 }
 
+/**
+ * Coloured status dot (green READY, amber starting/booting/
+ * stopping/provisioning, red error/setup-missing, grey stopped).
+ * Always paired with a text label; the dot itself carries the
+ * label as its accessibility description, so state is never
+ * conveyed by colour alone. Fixed mid-tone colours read on both
+ * light and dark themes.
+ */
+@Composable
+private fun StatusDot(status: VmStatus) {
+    val light = statusLight(status)
+    val colour = when (light.colour) {
+        StatusLightColour.GREEN -> Color(0xFF2E9E4F)
+        StatusLightColour.AMBER -> Color(0xFFE8A100)
+        StatusLightColour.RED -> Color(0xFFD64545)
+        StatusLightColour.GREY -> Color(0xFF8A8A8A)
+    }
+    Box(
+        modifier = Modifier
+            .size(14.dp)
+            .clip(CircleShape)
+            .background(colour)
+            .semantics { contentDescription = "VM status: ${light.label}" },
+    )
+}
+
 @Composable
 private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
     Column(
@@ -127,7 +173,14 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
     ) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Status: ${state.status}", style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(state.status)
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        "Status: ${state.status} — ${statusLight(state.status).label}",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
                 Text(state.message)
                 if (state.isRunning) {
                     Text(

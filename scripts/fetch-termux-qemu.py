@@ -22,9 +22,17 @@ API 24+). This script reuses those binaries:
   5. Patches DT_RUNPATH from the Termux prefix to $ORIGIN in place, so
      the loader finds bundled libs next to the executable regardless of
      LD_LIBRARY_PATH / linker-namespace behaviour.
-  6. Verifies: every DT_NEEDED is bundled or an Android system lib,
+  6. Patches the hardcoded Termux resolv.conf path in
+     libslirp.so/libgio-2.0.so to /data/data/com.aashish.dockdroid/
+     r.conf (shorter, NUL-padded in place; tied to applicationId).
+     Without this, slirp's 10.0.2.3 DNS forwarder reads upstreams
+     from Termux's private data — unreadable in DockDroid — and
+     every guest lookup times out (author's phone, 2026-12-31).
+     The app writes the phone's system DNS servers to r.conf
+     before launching QEMU.
+  7. Verifies: every DT_NEEDED is bundled or an Android system lib,
      every file is AArch64, no RUNPATH points at the Termux prefix.
-  7. Also fetches qemu-common (21 MB .deb) and extracts ONLY
+  8. Also fetches qemu-common (21 MB .deb) and extracts ONLY
      edk2-aarch64-code.fd -> assets/firmware/QEMU_EFI.fd (bundled
      firmware, proven on the author's phone with -bios; the app
      installs it to files/vm/QEMU_EFI.fd, SHA-256 verified against
@@ -76,6 +84,13 @@ FIRMWARE_SHA256 = ('47765fe344818cbc464b1c14ae658fb4b854f5c2ceffa982'
                    '411731eb4865594d')
 FIRMWARE_MEMBER = ('./data/data/com.termux/files/usr/share/qemu/'
                    'edk2-aarch64-code.fd')
+# Termux libslirp/libgio hardcode this resolv.conf path for DNS
+# upstreams. Patch it to a file in DockDroid's own data dir (must
+# stay shorter than the original; applicationId is
+# com.aashish.dockdroid — update both together if it ever changes).
+TERMUX_RESOLV_CONF = b'/data/data/com.termux/files/usr/etc/resolv.conf'
+APP_RESOLV_CONF = b'/data/data/com.aashish.dockdroid/r.conf'
+RESOLV_CONF_PATCH_LIBS = {'libslirp.so', 'libgio-2.0.so'}
 EDK2_LICENCES_MEMBER = ('./data/data/com.termux/files/usr/share/qemu/'
                         'edk2-licenses.txt')
 SEED_ELFS = {
@@ -278,8 +293,21 @@ def main():
     for son, path in reach.items():
         sources[new_name(son)] = path
     manifest = {}
+    assert len(APP_RESOLV_CONF) < len(TERMUX_RESOLV_CONF)
     for name, src in sorted(sources.items()):
         data = patch_elf(bytearray(open(src, 'rb').read()))
+        if name in RESOLV_CONF_PATCH_LIBS:
+            count = bytes(data).count(TERMUX_RESOLV_CONF)
+            if count != 1:
+                sys.exit(f'{name}: expected exactly 1 hardcoded '
+                         f'resolv.conf path, found {count} — Termux '
+                         'build changed; re-verify DNS patch')
+            idx = bytes(data).index(TERMUX_RESOLV_CONF)
+            data[idx:idx + len(TERMUX_RESOLV_CONF)] = (
+                APP_RESOLV_CONF +
+                b'\x00' * (len(TERMUX_RESOLV_CONF) - len(APP_RESOLV_CONF)))
+            print(f'  patched resolv.conf path in {name} -> '
+                  f'{APP_RESOLV_CONF.decode()}')
         dst = os.path.join(out_dir, name)
         open(dst, 'wb').write(data)
         os.chmod(dst, 0o755)
@@ -296,6 +324,12 @@ def main():
                 problems.append(f'{name} needs {n}')
         if 'com.termux' in out:
             problems.append(f'{name} still references Termux prefix')
+        if name in RESOLV_CONF_PATCH_LIBS:
+            blob = open(path, 'rb').read()
+            if TERMUX_RESOLV_CONF in blob:
+                problems.append(f'{name} still has Termux resolv.conf path')
+            if APP_RESOLV_CONF not in blob:
+                problems.append(f'{name} missing patched r.conf path')
         hdr = subprocess.run(['readelf', '-h', path],
                              capture_output=True, text=True).stdout
         if 'AArch64' not in hdr:

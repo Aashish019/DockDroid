@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.net.ConnectivityManager
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -50,6 +51,7 @@ class QemuVmService : Service() {
     private var statsJob: Job? = null
     private var startJob: Job? = null
     private var startedAtMs: Long = 0
+    private var dnsProxy: DnsProxyServer? = null
 
     /**
      * Set by stopVm(), cleared by startVm(). The start coroutine checks it
@@ -130,6 +132,10 @@ class QemuVmService : Service() {
                 paths.qmpSocket.delete()
                 paths.pidFile.delete()
 
+                // DNS first: QEMU guestfwd connects to the proxy's
+                // TCP 5353 at startup and QEMU refuses to start if
+                // refused; patched libslirp reads r.conf at init.
+                startDnsProxyAndWriteResolvConf()
                 val kvm = QemuCommand.isKvmUsable()
                 // The guest image contains no SSH key. Generate our
                 // keypair in-app if needed and pass the public key via
@@ -285,6 +291,8 @@ class QemuVmService : Service() {
     }
 
     private fun cleanupAfterExit() {
+        dnsProxy?.stop()
+        dnsProxy = null
         // VM gone: next boot's first command is cold again.
         DockerController.resetFirstCommandAllowance()
         statsJob?.cancel()
@@ -304,6 +312,52 @@ class QemuVmService : Service() {
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /** Phone's current system DNS servers (empty if unknown). */
+    private fun systemDnsServers(): List<java.net.InetAddress> = try {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val network = cm.activeNetwork
+        val props = network?.let { cm.getLinkProperties(it) }
+        props?.dnsServers ?: emptyList()
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    /**
+     * Write r.conf for patched libslirp/libgio (their hardcoded
+     * Termux resolv.conf path is patched to
+     * /data/data/com.aashish.dockdroid/r.conf by the fetch script)
+     * and start the app DNS proxy. Must run before QEMU launches.
+     */
+    private fun startDnsProxyAndWriteResolvConf() {
+        val upstreams = systemDnsServers()
+        try {
+            val rConf = java.io.File(dataDir, "r.conf")
+            rConf.writeText(
+                GuestDns.resolvConfContent(
+                    upstreams.map { it.hostAddress ?: it.toString() }
+                )
+            )
+            appendLog(
+                "Wrote ${rConf.absolutePath} for patched libslirp " +
+                    "(upstreams: ${upstreams.map { it.hostAddress }})"
+            )
+        } catch (e: Exception) {
+            appendLog("Could not write r.conf for libslirp: ${e.message}")
+        }
+        val proxy = DnsProxyServer(
+            upstreams = { systemDnsServers() },
+            log = { appendLog(it) },
+        )
+        dnsProxy = proxy
+        appendLog(proxy.start())
+        if (!DnsProxyState.tcp5353Bound) {
+            appendLog(
+                "WARNING: DNS proxy TCP ${DnsProxyServer.GUESTFWD_TCP_PORT} " +
+                    "not bound — QEMU guestfwd will refuse to start."
+            )
+        }
     }
 
     /** Copy QEMU stdout/stderr (incl. guest serial console) to vm/qemu.log. */
@@ -365,11 +419,10 @@ class QemuVmService : Service() {
                         appendLog(
                             if (healed) {
                                 "Guest DNS healed: resolv.conf now " +
-                                    "nameserver ${GuestDns.SLIRP_DNS} " +
-                                    "(was ${GuestDns.LEGACY_PINNED_DNS})."
+                                    "nameserver ${DnsProxyState.guestTarget()}."
                             } else {
                                 "Guest DNS ok (nameserver " +
-                                    "${GuestDns.SLIRP_DNS})."
+                                    "${DnsProxyState.guestTarget()})."
                             }
                         )
                     } catch (e: Exception) {

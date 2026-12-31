@@ -23,11 +23,24 @@ import java.io.File
  *   cost of NAT-only networking for the guest. Every hostfwd binds
  *   127.0.0.1 ONLY: an unqualified hostfwd listens on all interfaces, which
  *   would expose guest SSH/Docker ports to the whole LAN.
- * - Guest DNS is slirp's forwarder 10.0.2.3 (explicit dns= so DHCP
- *   offers it). A public resolver pin (dns=1.1.1.1) was tried and
- *   FAILED on the author's phone (2026-12-31: registry lookup on
- *   1.1.1.1:53 i/o timeout during nginx deploy), while 10.0.2.3
- *   worked in her manual Termux VM. See GuestDns.
+ * - Guest DNS: DHCP offers slirp's forwarder 10.0.2.3 (dns= cannot
+ *   be 10.0.2.2 — QEMU rejects "DNS must be different from host",
+ *   verified). Both 1.1.1.1 and unpatched 10.0.2.3 timed out on
+ *   the author's phone: Termux libslirp reads upstreams from
+ *   Termux's private resolv.conf. The app therefore also runs a
+ *   DNS proxy on host 127.0.0.1:53 (guest 10.0.2.2, healed into
+ *   resolv.conf when the bind succeeds) and the fetch script
+ *   patches libslirp to read the app's r.conf so 10.0.2.3 works.
+ *   guestfwd 10.0.2.100:53 -> host 127.0.0.1:5353 is the
+ *   DNS-over-TCP fallback; QEMU connects to it at startup, so the
+ *   proxy must listen BEFORE QEMU launches. See GuestDns/DnsProxy.
+ * - Boot speed: TCG translation dominates (~330 s to READY on the
+ *   author's phone). tb-size=256 enlarges the translation-block
+ *   cache (RAM tradeoff: QEMU RSS was already 2573 MB with a
+ *   2048 MB guest). cache=writeback already on. aio=native/
+ *   io_uring are not supported in the Termux build (checked), so
+ *   aio stays default threads. discard=unmap deliberately not
+ *   set: space reclamation, not speed, and host-fs dependent.
  * - virtio PCI devices get romfile= (empty): without it QEMU looks for
  *   efi-virtio.rom in its data dir, which we do not ship, and fails to
  *   start. The option ROM is only needed for PXE network boot; we boot
@@ -86,7 +99,9 @@ object QemuCommand {
             addAll(extraForwards.filter { !it.builtIn })
         }
         val netdev = buildString {
-            append("user,id=net0,dns=${config.guestDns}")
+            append("user,id=net0,dns=${config.guestDns}" +
+                ",guestfwd=tcp:${GuestDns.GUESTFWD_DNS}:53" +
+                "-tcp:127.0.0.1:${DnsProxyServer.GUESTFWD_TCP_PORT}")
             forwards.forEach { f ->
                 append(",hostfwd=${f.protocol}:127.0.0.1:${f.hostPort}-:${f.guestPort}")
             }
@@ -99,7 +114,7 @@ object QemuCommand {
                 addAll(listOf("-accel", "kvm"))
                 addAll(listOf("-cpu", "host"))
             } else {
-                addAll(listOf("-accel", "tcg,thread=multi"))
+                addAll(listOf("-accel", "tcg,thread=multi,tb-size=256"))
                 // cortex-a72, not max: ~40% faster cached hello-world
                 // on the author's phone (30.7s vs 50s at 2 vCPUs).
                 addAll(listOf("-cpu", "cortex-a72"))

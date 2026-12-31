@@ -69,10 +69,18 @@ Key design decisions:
   switches.
 - **Loopback-only forwards**: every hostfwd (built-in and dynamic) binds
   `127.0.0.1`, never all interfaces, so guest SSH/Docker ports are not
-  exposed to the LAN. Guest DNS is slirp's forwarder `10.0.2.3`
-  (explicit `dns=10.0.2.3`; a public-resolver pin to `1.1.1.1` timed
-  out on the author's phone during an nginx pull, while `10.0.2.3`
-  worked — the app heals older guest images that baked in `1.1.1.1`),
+  exposed to the LAN. Guest DNS: the app runs a DNS proxy on
+  host 127.0.0.1:53 (guest `10.0.2.2`) forwarding to the phone's
+  system resolvers, and the QEMU fetch script patches libslirp's
+  hardcoded Termux resolv.conf path to the app's `r.conf` so
+  slirp's `10.0.2.3` forwarder also works — both `1.1.1.1` and
+  unpatched `10.0.2.3` timed out on the author's phone
+  (2026-12-31; see docs/MEASUREMENTS.md). The app heals guest
+  resolv.conf to the live path at READY. Boot is slow under TCG
+  (~330 s to READY on the author's phone); a Rust rewrite would
+  not help — QEMU emulation dominates. The dashboard/header
+  status dot is green READY, amber starting/booting/stopping,
+  red error, grey stopped, always with a text label.
   and virtio PCI devices use `romfile=` so QEMU does not look for an
   `efi-virtio.rom` data file we do not ship (PXE boot is not used; edk2
   boots from disk with its native virtio drivers).

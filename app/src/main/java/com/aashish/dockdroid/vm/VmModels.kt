@@ -25,14 +25,14 @@ data class VmConfig(
     val sshUser: String = "docker",
     /**
      * Resolver handed to the guest via slirp DHCP (dns= option):
-     * slirp's built-in DNS forwarder, 10.0.2.3, which forwards to the
-     * host resolver. Explicit (rather than relying on the slirp
-     * default) so DHCP always offers it. Do NOT pin a public
-     * resolver here: dns=1.1.1.1 timed out on the author's phone
-     * (2026-12-31, nginx pull: lookup on 1.1.1.1:53 i/o timeout),
-     * while 10.0.2.3 worked in her Termux reference VM. The guest
-     * image writes the same to /etc/resolv.conf.head, and the app
-     * heals older images that baked in 1.1.1.1 — see GuestDns.
+     * slirp's forwarder 10.0.2.3. It cannot be the app proxy
+     * 10.0.2.2 (QEMU: "DNS must be different from host"). The
+     * fetch script patches libslirp to read upstreams from the
+     * app's r.conf, so 10.0.2.3 works; when the app DNS proxy
+     * binds host 127.0.0.1:53 the heal instead points guest
+     * resolv.conf at 10.0.2.2. See GuestDns/DnsProxy for the
+     * phone evidence (1.1.1.1 and unpatched 10.0.2.3 both timed
+     * out; Termux libslirp reads Termux's private resolv.conf).
      */
     val guestDns: String = GuestDns.SLIRP_DNS,
 ) {

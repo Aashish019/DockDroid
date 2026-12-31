@@ -154,8 +154,9 @@ class DockerController(
     }
 
     /**
-     * Heal legacy guest DNS (1.1.1.1 pin in guest-v1 image) to slirp
-     * 10.0.2.3, idempotently, at most once per boot. Returns true if
+     * Heal guest DNS to the live target (app proxy 10.0.2.2 when
+     * bound, else patched slirp 10.0.2.3; replaces the legacy
+     * 1.1.1.1 pin and the other path), idempotently, once per boot. Returns true if
      * files were rewritten. Does not consume the first-command
      * allowance. Throws on SSH failure — callers log and continue
      * (deploy retries the heal if it has not succeeded this boot).
@@ -164,7 +165,7 @@ class DockerController(
     suspend fun healGuestDnsIfNeeded(): Boolean {
         if (dnsHealDone.get()) return false
         val result = exec(
-            GuestDns.healCommand(),
+            GuestDns.healCommand(DnsProxyState.guestTarget()),
             timeoutMs = DockerTimeouts.DEFAULT_MS,
             operation = "guest DNS check/heal",
             firstCommandAllowance = false,

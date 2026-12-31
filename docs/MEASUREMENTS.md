@@ -285,3 +285,87 @@ faster, but it is a single measurement at the old CPU model — it
 does not by itself prove the same gain at `cortex-a72`, and bridge
 stays the default for isolation. Re-measure at `cortex-a72` / 2
 before changing any default.
+
+## Guest DNS failure in-app (2026-12-31) — root cause + retest
+
+Phone evidence: app READY, nginx deploy failed DNS twice —
+`lookup registry-1.docker.io on 1.1.1.1:53: i/o timeout`, then after
+healing to slirp, `lookup ... on 10.0.2.3:53: i/o timeout`. The
+manual Termux VM pulled fine on the same phone/network.
+
+Root cause (verified in the bundled binaries): Termux's libslirp
+reads upstream resolvers from
+`/data/data/com.termux/files/usr/etc/resolv.conf` — that exact
+string occurs once in `libslirp.so` (and once in `libgio-2.0.so`).
+In Termux that file exists; inside DockDroid it is another app's
+private data, so slirp's 10.0.2.3 forwarder had no upstream.
+Direct guest UDP to 1.1.1.1 also timed out (carrier/slirp UDP).
+
+Fixes now layered:
+1. App DNS proxy on host `127.0.0.1:53` (UDP+TCP), guest
+   nameserver `10.0.2.2`, forwarding to the phone's system DNS
+   servers with TCP retry. Android may refuse binding port 53 —
+   the Logs tab shows the bind result and the guest target chosen.
+2. `fetch-termux-qemu.py` patches the hardcoded resolv.conf path
+   in libslirp/libgio to `/data/data/com.aashish.dockdroid/r.conf`;
+   the app writes system DNS servers there before launching QEMU,
+   so slirp `10.0.2.3` works as it did in Termux.
+3. DNS-over-TCP fallback: QEMU `guestfwd=tcp:10.0.2.100:53 ->
+   127.0.0.1:5353` (app proxy TCP listener; must listen before
+   QEMU starts or QEMU refuses). Needs `options use-vc` in guest
+   resolv.conf — Docker daemon's Go resolver honours it, musl's
+   likely does not, so this is a manual fallback, not automatic.
+
+Phone retest (new APK, restart VM, wait READY):
+1. Logs tab: expect `DNS proxy: UDP53=... guest nameserver=...`
+   and `Guest DNS healed/ok (nameserver 10.0.2.2 or 10.0.2.3)`.
+2. Deploy nginx:alpine again — pull should resolve and complete.
+3. If it still fails, in the guest (SSH/Termux):
+   `cat /etc/resolv.conf`, `nslookup registry-1.docker.io`,
+   `nslookup registry-1.docker.io 10.0.2.2`,
+   `nslookup registry-1.docker.io 10.0.2.3`,
+   `wget -qO- https://registry-1.docker.io/v2/ ; echo $?`
+   (401/empty body = TCP+TLS egress works, DNS was the issue;
+   timeout = outbound TCP via slirp is also broken).
+   There is no `restrict=on` in the netdev, so guest outbound
+   TCP should NAT through slirp like it did in Termux.
+
+## Why boot takes ~330 s — and whether Rust would help
+
+Author's phone: uptime 339 s at READY+deploying, QEMU RAM
+2573 MB (2048 MB guest), device free RAM 1690 MB.
+
+The bottleneck is QEMU TCG software emulation: unrooted phones
+expose no /dev/kvm, so every guest instruction is translated and
+executed by QEMU on the phone CPU, and Docker/Go binaries are
+heavy. Rewriting the app in Rust would not speed the guest —
+the Kotlin app only launches QEMU and talks SSH; ~all the time
+is inside QEMU/guest. Real speedups, in order:
+- KVM hardware virtualisation (rooted/KVM-enabled device, or
+  Android Virtualization Framework on supported Pixels): guest
+  runs at near-native speed. Not available unrooted here.
+- Snapshot resume (savevm/loadvm): restore a booted guest
+  instead of cold-booting. Promising but unimplemented: snapshot
+  size/RAM, qcow2 internal snapshots under TCG, and stale-state
+  (clock, Docker) risks need device testing first.
+- Direct kernel boot (-kernel/-initrd/-append root=...): skips
+  edk2 firmware + bootloader. Expected saving is the firmware
+  phase only (seconds to tens of seconds under TCG), not the
+  Alpine+Docker userspace boot. Not implemented: extracting
+  vmlinuz/initramfs from the guest image and keeping them in
+  sync with image updates adds a failure mode; the proven -bios
+  path stays default until measured on device.
+- Already applied: -cpu cortex-a72 (30.7 s vs 50 s cached
+  hello-world), -smp 2, cache=writeback, and now
+  -accel tcg,thread=multi,tb-size=256 (bigger translation cache;
+  RAM tradeoff — watch QEMU RSS). aio=native/io_uring are not
+  supported in the Termux QEMU build (checked strings), so disk
+  AIO stays on threads. discard=unmap is space, not speed.
+- Readiness polling adds at most one poll interval (5 s,
+  backing off to 30 s only after repeated failures) of apparent
+  delay; the 120 s probe budget does not delay READY once SSH
+  answers.
+- RAM: 2048 MB guest + TCG overhead = 2573 MB RSS with only
+  1690 MB free — memory pressure may add paging/thermal slowdown.
+  Worth a 1536 MB comparison run before changing the default:
+  record boot-to-READY and cached hello-world at 1536 vs 2048.

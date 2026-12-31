@@ -43,11 +43,14 @@ fi
 echo "Guest architecture: $ARCH (ok)"
 
 # --- DNS -------------------------------------------------------------------
-# Guest DNS is QEMU slirp's forwarder 10.0.2.3 (-> host resolver).
-# Do NOT pin a public resolver: 1.1.1.1 timed out on the author's
-# phone (2026-12-31, nginx pull lookup on 1.1.1.1:53 i/o timeout),
-# while 10.0.2.3 worked in her Termux reference VM. The guest-v1
-# image baked in 1.1.1.1; the app heals it at runtime (GuestDns).
+# Guest DNS default is slirp's forwarder 10.0.2.3. Do NOT pin a
+# public resolver: 1.1.1.1 timed out on the author's phone
+# (2026-12-31), and unpatched 10.0.2.3 ALSO timed out in-app —
+# Termux libslirp reads upstreams from Termux's private
+# resolv.conf. The fetch script patches that path to the app's
+# r.conf, and the app also runs a DNS proxy at guest 10.0.2.2 and
+# heals resolv.conf to whichever path is live (GuestDns/DnsProxy).
+# Baking 10.0.2.3 here covers early boot before the heal runs.
 # The app sets dns=10.0.2.3 in the netdev, and we also pin it in
 # the guest: resolv.conf.head is
 # prepended by Alpine's udhcpc script on every DHCP lease, so this
