@@ -33,5 +33,21 @@ Requirements for the binaries:
   See `docs/LICENSING.md`.
 
 These files are git-ignored on purpose: they are large, architecture
-specific, and built separately. See `scripts/build-qemu-android.sh` for the
-(best-effort, currently untested) cross-compile recipe and the alternatives.
+specific, and built separately. **Never commit them.**
+
+How to populate this folder (chosen route, 2026-12-31):
+
+```bash
+python3 scripts/fetch-termux-qemu.py
+```
+
+That packages Termux's `qemu-system-aarch64-headless` build: ELF
+`DT_NEEDED` closure only (71 files, 70.9 MB uncompressed at QEMU
+1:11.1.4), versioned sonames renamed to plain `.so`
+(`libglib-2.0.so.0` → `libglib-2.0.so`, because Android only
+extracts `lib*.so`), `DT_RUNPATH` patched to `$ORIGIN`, closure
+verified. Full rationale, risks and device-test steps:
+`docs/QEMU-PACKAGING.md`. The bundle is ELF-verified but **not yet
+device-tested**. `scripts/build-qemu-android.sh` remains as the
+from-source cross-compile alternative (dependency builds not
+implemented).

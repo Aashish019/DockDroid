@@ -11,7 +11,9 @@ data class VmConfig(
      * first run after boot took 2m7s, then 60.6s / 58.1s / 58.7s
      * cached. 4 vCPUs gave no speedup — under TCG the extra vCPU
      * threads just contend for the phone's real cores — so the
-     * default is 2. See docs/MEASUREMENTS.md.
+     * default is 2. With `-cpu cortex-a72` (the TCG model, see
+     * QemuCommand) 2 vCPUs was also fastest cached: 30.7s vs 35s
+     * at 4. See docs/MEASUREMENTS.md.
      */
     val vcpus: Int = 2,
     val ramMb: Int = 2048,

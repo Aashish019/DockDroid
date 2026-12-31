@@ -44,7 +44,11 @@ class QmpAndQemuCommandTest {
         val joined = cmd.joinToString(" ")
         assertTrue(joined.contains("-machine virt"))
         assertTrue(joined.contains("-accel tcg,thread=multi"))
-        assertTrue(joined.contains("-cpu max"))
+        // cortex-a72, not max: measured cached hello-world 30.7s vs 50s
+        // at 2 vCPUs on the author's phone.
+        assertTrue(joined.contains("-cpu cortex-a72"))
+        assertFalse(joined.contains("-cpu max"))
+        assertFalse(joined.contains("-cpu host"))
         assertTrue(joined.contains("-smp 2")) // measured: 4 vCPUs gave no speedup
         assertTrue(joined.contains("-m 2048"))
         // Host forwards bind loopback ONLY — never all interfaces, or
@@ -68,6 +72,8 @@ class QmpAndQemuCommandTest {
         val joined = cmd.joinToString(" ")
         assertTrue(joined.contains("-accel kvm"))
         assertTrue(joined.contains("-cpu host"))
+        assertFalse(joined.contains("cortex-a72"))
+        assertTrue(joined.contains("-smp 2"))
         assertFalse(joined.contains("tcg"))
     }
 

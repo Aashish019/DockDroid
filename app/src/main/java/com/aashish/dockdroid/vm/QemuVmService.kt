@@ -162,8 +162,14 @@ class QemuVmService : Service() {
                     .directory(paths.vmDir)
                     .redirectErrorStream(true)
                     .apply {
-                        // QEMU's bundled .so dependencies live next to it.
+                        // QEMU's bundled .so dependencies live next to it
+                        // (their RUNPATH is also patched to $ORIGIN).
                         environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
+                        // Termux-built QEMU/glib hardcode Termux paths for
+                        // HOME/tmp; point them at app-private dirs that
+                        // actually exist and are writable.
+                        environment()["HOME"] = filesDir.absolutePath
+                        environment()["TMPDIR"] = cacheDir.absolutePath
                     }
                     .start()
                 qemuProcess = process

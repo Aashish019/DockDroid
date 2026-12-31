@@ -1,20 +1,15 @@
 #!/usr/bin/env bash
 # build-qemu-android.sh — cross-compile QEMU for Android arm64.
 #
-# STATUS: BEST-EFFORT / UNTESTED. Cross-compiling QEMU for Android is the
-# hardest part of this whole project. QEMU depends on glib, pixman, libffi,
-# zlib and (for -netdev user) libslirp, none of which ship in the NDK.
-# Expect to iterate. Nothing here has been run end-to-end by the author.
-#
-# Alternatives worth evaluating before sinking days into this:
-#   1. Termux packages: Termux builds qemu-system-aarch64-headless for
-#      Android. Its binaries are linked against Termux's prefix
-#      (/data/data/com.termux/files/usr), so they do not drop into another
-#      app unchanged — but Termux's build recipes (termux-packages repo)
-#      are the best reference for patches and dependency versions.
-#   2. Existing projects that bundle QEMU in an APK (e.g. Vectras VM,
-#      Limbo PC emulator forks) — study how they build/package QEMU, and
-#      respect QEMU's GPL licence if you reuse binaries.
+# STATUS: BEST-EFFORT / UNTESTED, and NOT the current route.
+# The chosen route is scripts/fetch-termux-qemu.py, which packages
+# Termux's qemu-system-aarch64-headless build (ELF closure, soname
+# renames, $ORIGIN RUNPATH) into jniLibs — see docs/QEMU-PACKAGING.md.
+# This script remains as the from-source alternative: a minimal
+# cross-compile would be far smaller than the Termux bundle
+# (70.9 MB, mostly audio/SPICE/GStreamer libs), but cross-compiling
+# QEMU + glib/pixman/libffi/libslirp for Bionic is days of iteration
+# and the dependency builds below are not implemented.
 #
 # Prerequisites: Android NDK r26+, meson, ninja, pkg-config, python3.
 # Usage:

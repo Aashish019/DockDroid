@@ -13,6 +13,12 @@ import java.io.File
  * - When /dev/kvm is readable+writable (rooted / KVM-enabled devices) we use
  *   `-accel kvm -cpu host`, the modern spelling of `-enable-kvm`. Combining
  *   `-accel tcg` with `-enable-kvm` would conflict, so it is either/or.
+ * - TCG uses `-cpu cortex-a72`, NOT `-cpu max`. Measured on the author's
+ *   phone (Alpine aarch64, 2048 MB, `docker run --rm hello-world` cached):
+ *   max,pauth-impdef/2 vCPU 50s, max/4 58-61s, cortex-a72/4 35s,
+ *   cortex-a72/2 30.7s. A simpler fixed CPU model is much cheaper for TCG
+ *   to emulate than `max` with all its features (pointer auth etc.).
+ *   KVM keeps `-cpu host` — there the real CPU executes the guest.
  * - User-mode networking (slirp) needs no root and gives us hostfwd, at the
  *   cost of NAT-only networking for the guest. Every hostfwd binds
  *   127.0.0.1 ONLY: an unqualified hostfwd listens on all interfaces, which
@@ -92,7 +98,9 @@ object QemuCommand {
                 addAll(listOf("-cpu", "host"))
             } else {
                 addAll(listOf("-accel", "tcg,thread=multi"))
-                addAll(listOf("-cpu", "max"))
+                // cortex-a72, not max: ~40% faster cached hello-world
+                // on the author's phone (30.7s vs 50s at 2 vCPUs).
+                addAll(listOf("-cpu", "cortex-a72"))
             }
             addAll(listOf("-smp", config.vcpus.toString()))
             addAll(listOf("-m", config.ramMb.toString()))

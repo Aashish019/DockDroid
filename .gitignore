@@ -22,3 +22,5 @@ id_ed25519*
 known_hosts
 *.keystore
 .alpine-build/
+.qemu-build/
+.qemu-termux-build/

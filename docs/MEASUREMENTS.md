@@ -25,7 +25,7 @@ DISK=~/alpine.qcow2
 EFI=~/QEMU_EFI.fd
 date '+QEMU start: %H:%M:%S'
 time qemu-system-aarch64 \
-  -machine virt -accel tcg,thread=multi -cpu max \
+  -machine virt -accel tcg,thread=multi -cpu cortex-a72 \
   -smp 2 -m 2048 \
   -bios "$EFI" \
   -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
@@ -35,7 +35,9 @@ time qemu-system-aarch64 \
   -nographic
 ```
 
-(`-smp 2` matches the app default — see Comparison test A for why.)
+(`-smp 2` and `-cpu cortex-a72` match the app defaults — see the
+CPU-model benchmark and Comparison test A for why. KVM devices use
+`-accel kvm -cpu host` instead.)
 
 Record: **boot time = (time the `login:` prompt appears) − (QEMU start
 time)**. The `time` wrapper only reports when QEMU exits, so it is a
@@ -137,6 +139,34 @@ action is in flight. The first command after boot is much slower
 again (see Comparison test A), so the first user Docker command each
 boot gets +180 s on top of its normal budget.
 
+## CPU-model benchmark: `cortex-a72` beats `max` under TCG
+
+Measured 2026-12-31 on the author's phone (aarch64 Alpine guest,
+Termux QEMU, 2048 MB, bridge network unless noted;
+`docker run --rm hello-world`):
+
+| CPU model / vCPUs | First run after boot | Cached |
+|---|---|---|
+| `max,pauth-impdef` / 2 | not measured | 50 s (single sample) |
+| `max,pauth-impdef` / 4 | 2m7s (127 s) | 58–61 s |
+| `cortex-a72` / 4 | 1m3s (63 s) | 35 s |
+| `cortex-a72` / 2 | 1m11s (71 s) | **30.7 s** |
+
+Also measured: `--network=host` at `max` / 2 vCPUs gave **30 s**
+cached, vs 50 s on bridge at the same CPU model — host networking
+also looks much faster (single measurement; see Comparison test B).
+That is a networking result, not a CPU result, so do not combine the
+two numbers into a claimed total until host networking is measured
+at `cortex-a72` too.
+
+Conclusion: **the app uses `-cpu cortex-a72` for TCG** (KVM keeps
+`-cpu host`, where the real CPU runs the guest) and **keeps
+`-smp 2`** — `cortex-a72` / 2 was fastest cached (30.7 s). A simpler
+fixed CPU model is cheaper for TCG to emulate than `max` with all
+its features. Note the first run after boot is still ~71 s even at
+`cortex-a72` / 2, so the first-command-after-boot timeout allowance
+(+180 s) stays.
+
 ## Comparison test A: `-smp 4` vs `-smp 2` — done, `-smp 2` wins
 
 Measured 2026-12-31 on the author's phone (aarch64, 2048 MB, bridge
@@ -160,7 +190,9 @@ the vCPU count changed. Keep RAM (2048 MB), disk, and forwards
 identical, and let the phone cool / close heavy apps between runs.
 
 ```bash
-# Termux: same launch as section 1, but -smp 4 (baseline was -smp 2):
+# Termux: historical protocol as measured (-cpu max, -smp 4;
+# baseline was -cpu max, -smp 2). For a fresh comparison today,
+# use -cpu cortex-a72 in both runs and change only -smp:
 date '+QEMU start: %H:%M:%S'
 time qemu-system-aarch64 \
   -machine virt -accel tcg,thread=multi -cpu max \
@@ -245,3 +277,11 @@ The app's Deploy dialog offers both: bridge with `-p 8080:80` is the
 default; the "Host networking" switch produces
 `docker run -d --name nginx --network=host nginx:alpine` (remember the
 `listen 8080;` requirement above).
+
+Measured 2026-12-31: `docker run --rm --network=host hello-world`
+cached took **30 s** at `-cpu max` / 2 vCPUs, vs 50 s on bridge at
+the same CPU model. That suggests host networking is also much
+faster, but it is a single measurement at the old CPU model — it
+does not by itself prove the same gain at `cortex-a72`, and bridge
+stays the default for isolation. Re-measure at `cortex-a72` / 2
+before changing any default.

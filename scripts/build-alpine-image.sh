@@ -110,7 +110,7 @@ qemu-img resize alpine-docker-aarch64.qcow2 "$DISK_SIZE"
 cat <<EOF
 Boot the image once to provision it:
 
-  qemu-system-aarch64 -machine virt -cpu max -smp 2 -m 2048 \\
+  qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 2 -m 2048 \\
     -bios /path/to/QEMU_EFI.fd \\
     -drive file=$WORK_DIR/alpine-docker-aarch64.qcow2,if=virtio,format=qcow2 \\
     -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22 \\

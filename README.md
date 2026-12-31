@@ -151,11 +151,25 @@ on first run (same verified flow as the guest image) to
 `files/vm/QEMU_EFI.fd` and passes `-bios` automatically. QEMU itself
 stays in jniLibs and is never downloaded.
 
-`scripts/build-qemu-android.sh` is a best-effort cross-compile recipe and
-is honest about the hard part (glib/pixman/libslirp for Bionic). Studying
-Termux's `qemu-system-aarch64-headless` build recipes is strongly
-recommended. QEMU is GPL-2.0 — see `docs/LICENSING.md` before distributing
-an APK that contains it.
+Chosen route (2026-12-31): reuse Termux's build — the same QEMU the
+author already runs in Termux on her phone.
+
+```bash
+python3 scripts/fetch-termux-qemu.py   # populates jniLibs/arm64-v8a/
+```
+
+It downloads `qemu-system-aarch64-headless` + `qemu-utils` and their
+ELF dependency closure from packages.termux.dev (SHA-256 verified),
+bundles only reachable libraries (71 files, 70.9 MB uncompressed at
+QEMU 1:11.1.4), renames versioned sonames to plain `.so` so Android
+extracts them, and patches RUNPATH to `$ORIGIN`. The bundle is
+ELF-verified but **not yet device-tested**; legacy jniLibs packaging
+stores the `.so` files uncompressed, so the APK grows by ~71 MB.
+Rationale, risks and device-test steps: `docs/QEMU-PACKAGING.md`.
+`scripts/build-qemu-android.sh` remains as the from-source
+cross-compile alternative (dependency builds not implemented).
+QEMU is GPL-2.0 — see `docs/LICENSING.md` before distributing an
+APK that contains it. Binaries are git-ignored; never commit them.
 
 ### 2. Alpine + Docker guest image (downloaded on first run)
 
@@ -228,10 +242,15 @@ installs the fw_cfg key as `~docker/.ssh/authorized_keys`. Details:
 - **Performance**: TCG emulation on unrooted phones is slow; Docker image
   pulls and builds inside the guest will be painful. KVM devices are the
   exception, not the rule. Measured on the author's phone (2048 MB,
-  bridge): at 2 vCPUs `docker run --rm hello-world` took 1m37s with
-  pull and 50s cached (single sample); at 4 vCPUs the first run after
-  boot took 2m7s, then ~59s cached — no speedup, so `-smp 2` is the
-  default. The first command after boot is much slower than later
+  bridge, `docker run --rm hello-world` cached): `-cpu max` took 50s
+  at 2 vCPUs (1m37s with pull) and 58–61s at 4 vCPUs (first run
+  after boot 2m7s) — no speedup from 4 vCPUs, so `-smp 2` is the
+  default. `-cpu cortex-a72` was much faster: 35s cached at 4 vCPUs
+  (1m3s after boot) and **30.7s cached at 2 vCPUs** (1m11s after
+  boot), so TCG uses `-cpu cortex-a72` (KVM keeps `-cpu host`).
+  `--network=host` also measured 30s cached at `-cpu max`/2 vs 50s
+  bridge (single measurement). The first command after boot is much
+  slower than later
   ones, so it gets +180s on top of its normal timeout. The app treats
   container actions as slow: generous per-operation SSH timeouts
   (ps/logs 90s, start/stop 180s, restart 240s, deploy/compose 600s),
