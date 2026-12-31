@@ -35,6 +35,20 @@ data class VmConfig(
      * out; Termux libslirp reads Termux's private resolv.conf).
      */
     val guestDns: String = GuestDns.SLIRP_DNS,
+    /**
+     * Direct kernel boot (-kernel/-initrd, skipping edk2) — OFF by
+     * default. The proven path is `-bios` edk2 (phone-verified).
+     * Direct boot only saves the firmware stage (seconds to tens of
+     * seconds of a ~330 s TCG boot, estimate) and needs kernel +
+     * initramfs matching the guest image, shipped as separate
+     * guest-v2 Release assets and downloaded to VmPaths.kernel /
+     * initrd, plus a correct root= in [kernelAppend] for the
+     * image layout. Enable only with those assets in place; if the
+     * files are missing the app falls back to edk2. See
+     * docs/SPEED.md.
+     */
+    val directKernelBoot: Boolean = false,
+    val kernelAppend: String = "console=ttyAMA0",
 ) {
     companion object {
         val DEFAULT = VmConfig()
@@ -59,6 +73,13 @@ class VmPaths(filesDir: File, nativeLibraryDir: String) {
      * firmware file is supplied alongside QEMU; see README.
      */
     val firmware: File = File(vmDir, "QEMU_EFI.fd")
+
+    /** Marker written after a successful savevm (see Snapshot). */
+    val snapshotMarker: File = File(vmDir, "snapshot.marker")
+
+    /** Direct-kernel-boot assets (guest-v2, opt-in; see VmConfig). */
+    val kernel: File = File(vmDir, "vmlinuz")
+    val initrd: File = File(vmDir, "initramfs")
 
     // QEMU ships as "libraries" so Android extracts them to nativeLibraryDir,
     // one of the few places SELinux allows executing binaries from.
@@ -154,6 +175,10 @@ data class VmUiState(
     val stats: VmStats = VmStats(),
     val containers: List<DockerContainer> = emptyList(),
     val containersLoading: Boolean = false,
+    /** Compose projects under ~/compose in the guest (for compose down). */
+    val composeProjects: List<String> = emptyList(),
+    /** A savevm snapshot marker exists (resume offered when stopped). */
+    val snapshotAvailable: Boolean = false,
     val portForwards: List<PortForward> = listOf(
         PortForward(VmConfig.DEFAULT.sshHostPort, VmConfig.DEFAULT.sshGuestPort, builtIn = true),
         PortForward(VmConfig.DEFAULT.webHostPort, VmConfig.DEFAULT.webGuestPort, builtIn = true),

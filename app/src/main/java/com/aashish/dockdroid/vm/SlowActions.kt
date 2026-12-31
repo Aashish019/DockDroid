@@ -66,6 +66,12 @@ object DockerTimeouts {
     /** `docker compose up -d`, possibly pulling several images. */
     const val COMPOSE_UP_MS = 600_000
 
+    /** `docker compose config -q` — parse/validate only, no pull. */
+    const val COMPOSE_CONFIG_MS = 120_000
+
+    /** `docker compose down` — stop + remove several containers. */
+    const val COMPOSE_DOWN_MS = 300_000
+
     /** `sudo poweroff`; the command itself should return or drop SSH. */
     const val POWEROFF_MS = 60_000
 

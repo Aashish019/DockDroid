@@ -118,6 +118,9 @@ class AssetProvisioner(
                 )
             }
             onProgress(1f)
+            // Fresh image: any snapshot in the old image is gone, so
+            // its marker must not offer a resume that cannot work.
+            paths.snapshotMarker.delete()
             paths.diskImage
         }
     }

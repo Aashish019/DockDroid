@@ -62,6 +62,13 @@ class QemuVmService : Service() {
     @Volatile
     private var stopRequested: Boolean = false
 
+    /** This start used -loadvm; early QEMU exit triggers cold fallback. */
+    @Volatile
+    private var resumeAttempted: Boolean = false
+
+    @Volatile
+    private var snapshotFallbackDone: Boolean = false
+
     private lateinit var paths: VmPaths
     private val config = VmConfig.DEFAULT
 
@@ -75,8 +82,12 @@ class QemuVmService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startVm()
+            ACTION_START -> startVm(
+                resume = intent.getBooleanExtra(EXTRA_RESUME_SNAPSHOT, false),
+            )
             ACTION_STOP -> scope.launch { stopVm() }
+            ACTION_SAVE_SNAPSHOT -> scope.launch { saveSnapshot() }
+            ACTION_DELETE_SNAPSHOT -> scope.launch { deleteSnapshot() }
             else -> Unit
         }
         // If Android kills us, do not auto-restart a VM the user may not want.
@@ -92,9 +103,29 @@ class QemuVmService : Service() {
         super.onDestroy()
     }
 
-    private fun startVm() {
+    private fun startVm(resume: Boolean = false) {
         if (qemuProcess?.isAlive == true || startJob?.isActive == true) return
         stopRequested = false
+        // Resume only with a usable marker; otherwise cold boot and
+        // say so. Marker is deleted when a fresh image is provisioned.
+        val marker = try {
+            if (paths.snapshotMarker.exists()) {
+                Snapshot.decodeMarker(paths.snapshotMarker.readText())
+            } else null
+        } catch (e: Exception) {
+            null
+        }
+        resumeAttempted = resume &&
+            Snapshot.isMarkerUsable(marker, paths.diskImage.length())
+        if (resume && !resumeAttempted) {
+            appendLog(
+                "Snapshot resume requested but no usable snapshot " +
+                    "marker; cold booting instead."
+            )
+            paths.snapshotMarker.delete()
+            VmRepository.update { it.copy(snapshotAvailable = false) }
+        }
+        if (!resume) snapshotFallbackDone = false
         // Fresh boot: the first user Docker command gets the extended
         // first-command-after-boot timeout budget again.
         DockerController.resetFirstCommandAllowance()
@@ -152,7 +183,14 @@ class QemuVmService : Service() {
                 val command = QemuCommand.build(
                     paths, config, kvmAvailable = kvm, extraForwards = extraForwards,
                     sshPublicKey = sshPublicKey,
+                    loadSnapshot = resumeAttempted,
                 )
+                if (resumeAttempted) {
+                    appendLog(
+                        "Resuming snapshot ${Snapshot.NAME} (-loadvm); " +
+                            "guest clock/containers restore to save time."
+                    )
+                }
                 appendLog("Starting: ${command.joinToString(" ")}")
                 appendLog(
                     if (kvm) "Accelerator: KVM (hardware virtualisation)"
@@ -371,9 +409,112 @@ class QemuVmService : Service() {
         }
     }
 
+    /**
+     * Save an internal qcow2 snapshot of the READY VM. Pauses the
+     * guest while ~RAM state is written; progress via busyActions.
+     * Marker is written only after QEMU confirms success.
+     */
+    private suspend fun saveSnapshot() {
+        if (qemuProcess?.isAlive != true) {
+            appendLog("Save snapshot ignored: VM is not running.")
+            return
+        }
+        if (VmRepository.state.value.status != VmStatus.READY) {
+            appendLog("Save snapshot ignored: wait until READY (Docker responding).")
+            VmRepository.update {
+                it.copy(message = "Wait for READY before saving a snapshot.")
+            }
+            return
+        }
+        VmRepository.update {
+            it.copy(
+                busyActions = it.busyActions + ("snapshot" to BusyAction(
+                    "snapshot",
+                    "Saving snapshot (VM pauses, writing RAM state)",
+                    System.currentTimeMillis(),
+                ))
+            )
+        }
+        try {
+            appendLog("Saving snapshot ${Snapshot.NAME} (savevm)…")
+            QmpClient(paths.qmpSocket).saveSnapshot()
+            paths.snapshotMarker.writeText(
+                Snapshot.encodeMarker(
+                    System.currentTimeMillis(),
+                    paths.diskImage.length(),
+                    paths.diskImage.lastModified(),
+                )
+            )
+            VmRepository.update {
+                it.copy(
+                    snapshotAvailable = true,
+                    message = "Snapshot saved. Next start can Resume snapshot.",
+                )
+            }
+            appendLog("Snapshot saved; marker written.")
+        } catch (e: Exception) {
+            appendLog("Save snapshot failed: ${e.message}")
+            VmRepository.update {
+                it.copy(message = "Save snapshot failed: ${e.message}")
+            }
+        } finally {
+            VmRepository.update { it.copy(busyActions = it.busyActions - "snapshot") }
+        }
+    }
+
+    private suspend fun deleteSnapshot() {
+        try {
+            if (qemuProcess?.isAlive == true) {
+                QmpClient(paths.qmpSocket).deleteSnapshot()
+            } else if (paths.qemuImgBinary.exists() && paths.diskImage.exists()) {
+                // Offline: qemu-img snapshot -d <image> <name>
+                val proc = ProcessBuilder(
+                    paths.qemuImgBinary.absolutePath,
+                    "snapshot", "-d", paths.diskImage.absolutePath, Snapshot.NAME,
+                ).redirectErrorStream(true).apply {
+                    environment()["LD_LIBRARY_PATH"] =
+                        applicationInfo.nativeLibraryDir
+                }.start()
+                val out = proc.inputStream.bufferedReader().readText()
+                val code = proc.waitFor()
+                appendLog("qemu-img snapshot -d exit $code: ${out.trim()}")
+            }
+        } catch (e: Exception) {
+            appendLog("Delete snapshot failed: ${e.message}")
+        } finally {
+            paths.snapshotMarker.delete()
+            VmRepository.update { it.copy(snapshotAvailable = false) }
+            // Started only to delete while stopped: don't linger.
+            if (qemuProcess?.isAlive != true) stopSelf()
+        }
+    }
+
     private suspend fun watchProcessExit(process: Process) = withContext(Dispatchers.IO) {
         val exitCode = process.waitFor()
         appendLog("QEMU exited with code $exitCode")
+        // -loadvm failure: QEMU exits early with an error. Fall back
+        // to one cold boot instead of leaving the user at ERROR.
+        val uptimeMs = if (startedAtMs > 0) {
+            System.currentTimeMillis() - startedAtMs
+        } else Long.MAX_VALUE
+        if (resumeAttempted && !snapshotFallbackDone && !stopRequested &&
+            exitCode != 0 && uptimeMs < SNAPSHOT_FALLBACK_WINDOW_MS
+        ) {
+            snapshotFallbackDone = true
+            resumeAttempted = false
+            appendLog(
+                "Snapshot resume failed (QEMU exited early); " +
+                    "falling back to cold boot. Snapshot marker kept; " +
+                    "delete it from the dashboard if it keeps failing."
+            )
+            dnsProxy?.stop()
+            dnsProxy = null
+            qemuProcess = null
+            statsJob?.cancel()
+            startJob = null
+            withContext(Dispatchers.Main) { startVm(resume = false) }
+            return@withContext
+        }
         if (VmRepository.state.value.status != VmStatus.STOPPING) {
             VmRepository.setStatus(
                 if (exitCode == 0) VmStatus.STOPPED else VmStatus.ERROR,
@@ -588,6 +729,9 @@ class QemuVmService : Service() {
     companion object {
         const val ACTION_START = "com.aashish.dockdroid.START_VM"
         const val ACTION_STOP = "com.aashish.dockdroid.STOP_VM"
+        const val ACTION_SAVE_SNAPSHOT = "com.aashish.dockdroid.SAVE_SNAPSHOT"
+        const val ACTION_DELETE_SNAPSHOT = "com.aashish.dockdroid.DELETE_SNAPSHOT"
+        const val EXTRA_RESUME_SNAPSHOT = "resume_snapshot"
         private const val CHANNEL_ID = "alpine_vm"
         private const val NOTIFICATION_ID = 1001
         // How long to retry QMP while its socket does not exist yet.
@@ -595,15 +739,51 @@ class QemuVmService : Service() {
         private const val QMP_CONNECT_RETRY_MS = 5_000L
         private const val WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours
         private const val READY_POLL_INTERVAL_MS = 5_000L
-        private const val READY_POLL_MAX_INTERVAL_MS = 30_000L
+        // Cap backoff at 15 s (was 30 s): readiness detection latency
+        // after Docker actually answers is at most one interval, and
+        // SSH attempts to a not-yet-listening forwarded port are
+        // refused host-side, so polling this often costs the guest
+        // little. See docs/SPEED.md.
+        private const val READY_POLL_MAX_INTERVAL_MS = 15_000L
+        // -loadvm failure exits within seconds; a guest that ran
+        // longer than this died for another reason, no fallback.
+        private const val SNAPSHOT_FALLBACK_WINDOW_MS = 180_000L
         private const val SLOW_BOOT_NOTE_MS = 5 * 60 * 1000L
         private const val MAX_LOG_TAIL_CHARS = 32_000
 
-        fun start(context: Context) {
+        fun start(context: Context, resumeSnapshot: Boolean = false) {
             ContextCompat.startForegroundService(
                 context,
-                Intent(context, QemuVmService::class.java).setAction(ACTION_START),
+                Intent(context, QemuVmService::class.java)
+                    .setAction(ACTION_START)
+                    .putExtra(EXTRA_RESUME_SNAPSHOT, resumeSnapshot),
             )
+        }
+
+        fun saveSnapshot(context: Context) {
+            try {
+                context.startService(
+                    Intent(context, QemuVmService::class.java)
+                        .setAction(ACTION_SAVE_SNAPSHOT)
+                )
+            } catch (e: IllegalStateException) {
+                // Service not running; nothing to snapshot.
+            }
+        }
+
+        fun deleteSnapshot(context: Context) {
+            // Works running (QMP delvm) or stopped (qemu-img); the
+            // stopped path needs the service, so start it foreground
+            // only if needed is overkill — marker removal is handled
+            // by the ViewModel when the service is not running.
+            try {
+                context.startService(
+                    Intent(context, QemuVmService::class.java)
+                        .setAction(ACTION_DELETE_SNAPSHOT)
+                )
+            } catch (e: IllegalStateException) {
+                // Background-start restriction; ViewModel fallback.
+            }
         }
 
         fun stop(context: Context) {

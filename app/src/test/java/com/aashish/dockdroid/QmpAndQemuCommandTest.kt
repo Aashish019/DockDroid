@@ -173,4 +173,52 @@ class QmpAndQemuCommandTest {
     fun `unexpected hmp hostfwd remove reply is failure`() {
         QmpClient.interpretHostFwdRemoveReply("invalid command")
     }
+
+    @Test
+    fun `loadvm only when resuming snapshot`() {
+        val cold = QemuCommand.build(fakePaths(), kvmAvailable = false)
+        assertFalse(cold.contains("-loadvm"))
+        val resumed = QemuCommand.build(
+            fakePaths(), kvmAvailable = false, loadSnapshot = true,
+        )
+        val idx = resumed.indexOf("-loadvm")
+        assertTrue(idx >= 0)
+        assertEquals("dockdroid-ready", resumed[idx + 1])
+    }
+
+    @Test
+    fun `direct kernel boot only when enabled and assets present`() {
+        val paths = fakePaths()
+        paths.kernel.parentFile?.mkdirs()
+        paths.kernel.writeBytes(byteArrayOf(1))
+        paths.initrd.writeBytes(byteArrayOf(2))
+        try {
+            // Flag off (default): proven -bios path, no -kernel.
+            val off = QemuCommand.build(paths, kvmAvailable = false)
+            assertFalse(off.contains("-kernel"))
+            // Flag on + assets present: direct kernel, no -bios.
+            val on = QemuCommand.build(
+                paths,
+                config = com.aashish.dockdroid.vm.VmConfig(
+                    directKernelBoot = true,
+                    kernelAppend = "console=ttyAMA0 root=/dev/vda3",
+                ),
+                kvmAvailable = false,
+            )
+            assertTrue(on.contains("-kernel"))
+            assertTrue(on.contains("-initrd"))
+            assertTrue(on.joinToString(" ").contains("root=/dev/vda3"))
+            assertFalse(on.contains("-bios"))
+        } finally {
+            paths.kernel.delete()
+            paths.initrd.delete()
+        }
+        // Flag on but assets missing: fall back, never fail to boot.
+        val fallback = QemuCommand.build(
+            paths,
+            config = com.aashish.dockdroid.vm.VmConfig(directKernelBoot = true),
+            kvmAvailable = false,
+        )
+        assertFalse(fallback.contains("-kernel"))
+    }
 }

@@ -92,6 +92,7 @@ object QemuCommand {
         kvmAvailable: Boolean,
         extraForwards: List<PortForward> = emptyList(),
         sshPublicKey: String? = null,
+        loadSnapshot: Boolean = false,
     ): List<String> {
         val forwards = buildList {
             add(PortForward(config.sshHostPort, config.sshGuestPort, builtIn = true))
@@ -121,11 +122,26 @@ object QemuCommand {
             }
             addAll(listOf("-smp", config.vcpus.toString()))
             addAll(listOf("-m", config.ramMb.toString()))
-            // The aarch64 `virt` machine has no built-in firmware: without
-            // UEFI (edk2) it cannot boot from the disk image. Use the
-            // firmware file when supplied (see VmPaths.firmware / README).
-            if (paths.firmware.exists()) {
+            // Boot path: edk2 firmware (proven on phone) by default.
+            // Direct kernel boot is opt-in (VmConfig.directKernelBoot)
+            // and only when kernel+initrd assets are actually present;
+            // otherwise fall back to edk2 rather than failing to boot.
+            val directKernel = config.directKernelBoot &&
+                paths.kernel.exists() && paths.initrd.exists()
+            if (directKernel) {
+                addAll(listOf("-kernel", paths.kernel.absolutePath))
+                addAll(listOf("-initrd", paths.initrd.absolutePath))
+                addAll(listOf("-append", config.kernelAppend))
+            } else if (paths.firmware.exists()) {
+                // The aarch64 `virt` machine has no built-in firmware:
+                // without UEFI (edk2) it cannot boot from the disk.
                 addAll(listOf("-bios", paths.firmware.absolutePath))
+            }
+            // Resume a savevm snapshot instead of cold-booting. The
+            // service only sets this when a marker exists and falls
+            // back to cold boot if QEMU exits early. See Snapshot.
+            if (loadSnapshot) {
+                addAll(Snapshot.loadArgs())
             }
             // Entropy for the guest (SSH host keys, TLS) — without it a
             // headless guest can stall waiting for randomness.

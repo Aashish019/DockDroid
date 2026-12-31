@@ -12,14 +12,24 @@ with Docker Engine and Docker Compose pre-installed inside the guest. The
 app gives you a dashboard, a container manager, dynamic port forwarding,
 and a log view — no root required.
 
-> **Status: working on a real phone (2026-12-31).** The CI APK contains
-> QEMU (Termux build, fetched at build time) and bundled edk2 firmware;
-> the Alpine+Docker guest image downloads on first run (SHA-256 pinned).
-> Verified end-to-end on an unrooted phone: VM boots (TCG, ~5 minutes),
-> Docker responds, `nginx:alpine` pulls and runs with `-p 8080:80`, and
-> the nginx welcome page serves at `http://localhost:8080`. Still early:
-> boot and container actions are slow under emulation, and guest DNS
-> needs the app's DNS proxy (see docs/MEASUREMENTS.md).
+> **Status: v1 verified on a real phone (2026-12-31); v2 in this
+> build.** v1.0.0 (commit `1dcb459`): VM boots (TCG, ~5 minutes),
+> Docker responds, `nginx:alpine` pulls and runs with `-p 8080:80`,
+> welcome page at `http://localhost:8080`. v2.0.0 adds in-app
+> compose deploy and snapshot/resume. The APK contains QEMU
+> (Termux build, fetched at build time) and bundled edk2 firmware;
+> the Alpine+Docker guest image downloads on first run (SHA-256
+> pinned). Still early: boot and container actions are slow under
+> emulation (docs/SPEED.md), and guest DNS needs the app's DNS
+> proxy (docs/MEASUREMENTS.md). See CHANGELOG.md.
+
+## Download
+
+Release APKs are on the
+[GitHub Releases page](https://github.com/Aashish019/DockDroid/releases)
+(`DockDroid-v<version>.apk`, arm64). The guest disk image is the
+separate `guest-v1` release asset, downloaded by the app itself on
+first run — you only install the APK.
 
 ## Why a VM at all?
 
@@ -328,6 +338,41 @@ Troubleshooting "App not installed":
    browser. **Logs** shows QEMU + guest serial console output.
 6. **Stop VM** (or the notification action) shuts the guest down cleanly.
 
+### Deploying a compose file
+
+Containers tab → **Deploy compose**:
+
+1. Pick a project name (lowercase letters, digits, `-`, `_`). It becomes
+   the guest directory `~/compose/<project>/` and the compose project
+   name (`docker compose -p <project>`).
+2. Paste your `docker-compose.yml`, or tap **Load .yml file from phone**
+   to pick one from storage. An nginx example is prefilled:
+
+   ```yaml
+   services:
+     web:
+       image: nginx:alpine
+       container_name: web
+       ports:
+         - "8080:80"
+       restart: unless-stopped
+   ```
+
+3. Tap **Deploy**. The app writes the file to
+   `~/compose/<project>/docker-compose.yml` in the guest (base64 over
+   SSH), validates it with `docker compose config -q` (config errors are
+   shown and nothing is deployed), then runs `docker compose up -d`.
+   Pulls + start can take several minutes under emulation; progress and
+   elapsed time are shown and buttons stay disabled meanwhile.
+4. Compose containers appear in the Containers list. To stop a project,
+   use **Compose down** next to it in the Compose projects list
+   (`docker compose down`; the file stays in the guest for next time).
+
+Ports in the compose file publish **inside the guest**. Phone port 8080
+is already forwarded to guest 8080, so `"8080:80"` opens at
+`http://127.0.0.1:8080` on the phone. For any other guest port (say a
+service on `"9000:9000"`), add a forward for it in the **Ports** tab.
+
 ## Limitations & caveats
 
 - **Performance**: TCG emulation on unrooted phones is slow; Docker image
@@ -376,7 +421,8 @@ Troubleshooting "App not installed":
       included; not yet device-tested)
 - [ ] Interactive terminal tab (SSH session)
 - [ ] VM settings UI (RAM/vCPUs/disk size), snapshots via qemu-img
-- [ ] Compose project management UI (`docker compose up -d` per project)
+- [x] Compose project management UI (deploy compose file, `up -d` /
+      `down` per project; see "Deploying a compose file")
 
 ## Licence
 

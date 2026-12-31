@@ -25,13 +25,17 @@ import java.io.OutputStreamWriter
  */
 class QmpClient(private val socketFile: File) {
 
-    suspend fun execute(command: String, arguments: JSONObject? = null): JSONObject =
+    suspend fun execute(
+        command: String,
+        arguments: JSONObject? = null,
+        timeoutMs: Long = TIMEOUT_MS,
+    ): JSONObject =
         withContext(Dispatchers.IO) {
-            withTimeout(TIMEOUT_MS) {
+            withTimeout(timeoutMs) {
                 LocalSocket().use { socket ->
                     // Blocking reads ignore coroutine timeouts, so the
                     // socket itself needs a read timeout too.
-                    socket.soTimeout = TIMEOUT_MS.toInt()
+                    socket.soTimeout = timeoutMs.toInt()
                     try {
                         socket.connect(
                             LocalSocketAddress(
@@ -79,12 +83,36 @@ class QmpClient(private val socketFile: File) {
         interpretHostFwdRemoveReply(humanMonitor(hostFwdRemoveCommand(forward)))
     }
 
-    private suspend fun humanMonitor(commandLine: String): String {
+    private suspend fun humanMonitor(
+        commandLine: String,
+        timeoutMs: Long = TIMEOUT_MS,
+    ): String {
         val reply = execute(
             "human-monitor-command",
             JSONObject().put("command-line", commandLine),
+            timeoutMs = timeoutMs,
         )
         return reply.optString("return", "")
+    }
+
+    /**
+     * Save an internal qcow2 snapshot (RAM + device state) of the
+     * running VM. Writing ~guest-RAM state to phone storage pauses
+     * the VM and can take minutes — hence the long timeout. See
+     * Snapshot for risks; resume is `-loadvm` at next start.
+     */
+    suspend fun saveSnapshot() {
+        Snapshot.interpretReply(
+            humanMonitor(Snapshot.saveCommand(), SNAPSHOT_TIMEOUT_MS),
+            "savevm ${Snapshot.NAME}",
+        )
+    }
+
+    suspend fun deleteSnapshot() {
+        Snapshot.interpretReply(
+            humanMonitor(Snapshot.deleteCommand(), SNAPSHOT_TIMEOUT_MS),
+            "delvm ${Snapshot.NAME}",
+        )
     }
 
     private fun send(writer: OutputStreamWriter, message: JSONObject) {
@@ -115,6 +143,9 @@ class QmpClient(private val socketFile: File) {
 
     companion object {
         private const val TIMEOUT_MS = 10_000L
+
+        /** savevm writes ~2 GB of RAM state; allow 10 minutes. */
+        private const val SNAPSHOT_TIMEOUT_MS = 600_000L
 
         /**
          * HMP commands for dynamic forwards. Pure helpers, unit-tested.

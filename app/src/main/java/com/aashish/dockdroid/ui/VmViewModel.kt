@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aashish.dockdroid.vm.AssetProvisioner
 import com.aashish.dockdroid.vm.BusyAction
+import com.aashish.dockdroid.vm.ComposeDeploy
 import com.aashish.dockdroid.vm.DockerController
 import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.GuestDns
@@ -86,6 +87,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             }
             current.copy(
                 setup = setup,
+                snapshotAvailable = paths.snapshotMarker.exists(),
                 status = status,
                 message = if (status == VmStatus.SETUP_MISSING) {
                     "Setup incomplete — see the checklist below."
@@ -159,6 +161,22 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startVm() = QemuVmService.start(getApplication())
     fun stopVm() = QemuVmService.stop(getApplication())
+
+    /** Start with -loadvm (snapshot resume, cold-boot fallback). */
+    fun resumeSnapshot() =
+        QemuVmService.start(getApplication(), resumeSnapshot = true)
+
+    fun saveSnapshot() = QemuVmService.saveSnapshot(getApplication())
+
+    fun deleteSnapshot() {
+        QemuVmService.deleteSnapshot(getApplication())
+        // If the service was not running, the marker may survive the
+        // background-start restriction; remove it here too. The
+        // internal snapshot itself is deleted by the service when
+        // it runs; an orphaned internal snapshot is harmless space.
+        paths.snapshotMarker.delete()
+        VmRepository.update { it.copy(snapshotAvailable = false) }
+    }
 
     fun openWebPort() {
         val port = state.value.portForwards.firstOrNull { it.builtIn && it.guestPort == 8080 }
@@ -266,6 +284,98 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 done = result.ok
             } catch (e: Exception) {
                 _snackbar.value = "Deploy failed: ${e.message}"
+            } finally {
+                endAction("deploy")
+            }
+            if (done) refreshContainers()
+        }
+    }
+
+    /**
+     * Deploy a compose file: YAML is written to
+     * ~/compose/<project>/docker-compose.yml in the guest, validated
+     * with `docker compose config -q`, then `up -d`. Shares the
+     * "deploy" busy key so it serialises with image deploy and
+     * container actions (parallel Docker work only contends for the
+     * emulated CPU) and double taps are rejected.
+     */
+    fun deployCompose(project: String, yaml: String) {
+        val name = project.trim()
+        if (!ComposeDeploy.isValidProjectName(name)) {
+            _snackbar.value =
+                "Invalid project name: lowercase letters, digits, '-' " +
+                    "and '_', starting with a letter or digit."
+            return
+        }
+        ComposeDeploy.checkComposeYaml(yaml)?.let {
+            _snackbar.value = it
+            return
+        }
+        if (mutatingBusy()) {
+            _snackbar.value =
+                "Another container action is still running — " +
+                    "actions are slow under emulation, please wait."
+            return
+        }
+        if (!tryBegin("deploy", "Deploying compose project $name (pull + start)")) return
+        viewModelScope.launch {
+            var done = false
+            try {
+                val result = docker.deployCompose(name, yaml)
+                _snackbar.value = if (result.ok) {
+                    "Compose project $name deployed"
+                } else {
+                    "Compose deploy failed: ${result.stderr.trim()}" +
+                        (GuestDns.deployErrorHint(result.stderr)
+                            ?.let { "\n$it" } ?: "")
+                }
+                done = result.ok
+            } catch (e: Exception) {
+                _snackbar.value = "Compose deploy failed: ${e.message}"
+            } finally {
+                endAction("deploy")
+            }
+            refreshComposeProjects()
+            if (done) refreshContainers()
+        }
+    }
+
+    /** Refresh the list of compose projects in the guest (for down). */
+    fun refreshComposeProjects() {
+        if (!tryBegin("compose:list", "Listing compose projects")) return
+        viewModelScope.launch {
+            try {
+                val projects = docker.listComposeProjects()
+                VmRepository.update { it.copy(composeProjects = projects) }
+            } catch (e: Exception) {
+                _snackbar.value = "Could not list compose projects: ${e.message}"
+            } finally {
+                endAction("compose:list")
+            }
+        }
+    }
+
+    /** `docker compose down` for [project]; serialised like deploy. */
+    fun composeDown(project: String) {
+        if (mutatingBusy()) {
+            _snackbar.value =
+                "Another container action is still running — " +
+                    "actions are slow under emulation, please wait."
+            return
+        }
+        if (!tryBegin("deploy", "Stopping compose project $project (down)")) return
+        viewModelScope.launch {
+            var done = false
+            try {
+                val result = docker.composeDown(project)
+                _snackbar.value = if (result.ok) {
+                    "Compose project $project stopped (down)"
+                } else {
+                    "Compose down failed: ${result.stderr.trim()}"
+                }
+                done = result.ok
+            } catch (e: Exception) {
+                _snackbar.value = "Compose down failed: ${e.message}"
             } finally {
                 endAction("deploy")
             }

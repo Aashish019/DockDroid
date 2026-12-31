@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.padding
@@ -61,7 +62,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.aashish.dockdroid.vm.ComposeDeploy
 import com.aashish.dockdroid.vm.DockerContainer
 import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.StatusLightColour
@@ -214,6 +219,39 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                         OutlinedButton(onClick = vm::refreshSetup) { Text("Re-check setup") }
                     }
                 }
+                // Snapshot/resume: biggest boot-speed win, explicit
+                // only. Saving pauses the VM while ~RAM state is
+                // written into the qcow2 (can take minutes, ~2 GB);
+                // resuming restores containers/clock to save time.
+                if (state.status == VmStatus.READY) {
+                    OutlinedButton(
+                        onClick = vm::saveSnapshot,
+                        enabled = "snapshot" !in state.busyActions,
+                    ) { Text("Save snapshot for fast resume") }
+                    Text(
+                        "Snapshot pauses the VM and writes about the " +
+                            "guest RAM size (~2 GB) into the disk image. " +
+                            "Resume restores this exact moment " +
+                            "(containers and clock included).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (!state.isRunning && state.snapshotAvailable) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = vm::resumeSnapshot,
+                            enabled = state.setup.canStart,
+                        ) { Text("Resume snapshot") }
+                        OutlinedButton(onClick = vm::deleteSnapshot) {
+                            Text("Delete snapshot")
+                        }
+                    }
+                    Text(
+                        "Resume skips cold boot. If it fails, the app " +
+                            "falls back to a normal cold boot once.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
         }
 
@@ -326,6 +364,7 @@ private fun BusyBanner(state: VmUiState) {
 @Composable
 private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     var showDeploy by remember { mutableStateOf(false) }
+    var showCompose by remember { mutableStateOf(false) }
     var logsFor by remember { mutableStateOf<DockerContainer?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -345,12 +384,58 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
             ) {
                 Text("Deploy image")
             }
+            OutlinedButton(
+                onClick = { showCompose = true },
+                enabled = state.status == VmStatus.READY && !mutatingBusy,
+            ) {
+                Text("Deploy compose")
+            }
         }
         BusyBanner(state)
         if (state.status != VmStatus.READY) {
             Text("Start the VM and wait for Docker to answer over SSH first.")
         }
         if (state.containersLoading) CircularProgressIndicator()
+
+        if (state.status == VmStatus.READY) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Compose projects",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                TextButton(
+                    onClick = vm::refreshComposeProjects,
+                    enabled = "compose:list" !in state.busyActions,
+                ) { Text("Refresh list") }
+            }
+            if (state.composeProjects.isEmpty()) {
+                Text(
+                    "None yet — tap Deploy compose, paste a compose " +
+                        "file, and it is written to ~/compose/<project>/ " +
+                        "in the guest and started with docker compose up -d.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                state.composeProjects.forEach { project ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.padding(12.dp).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(project)
+                            TextButton(
+                                onClick = { vm.composeDown(project) },
+                                enabled = !mutatingBusy,
+                            ) { Text("Compose down") }
+                        }
+                    }
+                }
+            }
+        }
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.containers, key = { it.id }) { container ->
@@ -397,9 +482,140 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
             },
         )
     }
+    if (showCompose) {
+        DeployComposeDialog(
+            onDismiss = { showCompose = false },
+            onDeploy = { project, yaml ->
+                showCompose = false
+                vm.deployCompose(project, yaml)
+            },
+        )
+    }
     logsFor?.let { container ->
         ContainerLogsDialog(container = container, vm = vm, onDismiss = { logsFor = null })
     }
+}
+
+/**
+ * Deploy a compose file: paste YAML or pick a .yml/.yaml file from
+ * phone storage. The file is written to ~/compose/<project>/
+ * docker-compose.yml in the guest, validated with
+ * `docker compose config -q`, then started with `up -d`.
+ */
+@Composable
+private fun DeployComposeDialog(
+    onDismiss: () -> Unit,
+    onDeploy: (project: String, yaml: String) -> Unit,
+) {
+    var project by remember { mutableStateOf("web") }
+    var yaml by remember { mutableStateOf(ComposeDeploy.EXAMPLE_YAML) }
+    var fileError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val text = kotlinx.coroutines.withContext(
+                        kotlinx.coroutines.Dispatchers.IO,
+                    ) {
+                        context.contentResolver.openInputStream(uri)
+                            ?.bufferedReader()?.use { it.readText() }
+                            ?: error("Could not open the selected file")
+                    }
+                    yaml = text
+                    fileError = null
+                } catch (e: Exception) {
+                    fileError = "Could not read file: ${e.message}"
+                }
+            }
+        }
+    }
+    val projectValid = ComposeDeploy.isValidProjectName(project.trim())
+    val yamlError = ComposeDeploy.checkComposeYaml(yaml)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Deploy compose") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    project, { project = it },
+                    label = { Text("Project name") },
+                    supportingText = {
+                        Text(
+                            if (projectValid) {
+                                "Guest dir ~/compose/${project.trim()}/, " +
+                                    "docker compose -p ${project.trim()}"
+                            } else {
+                                "Lowercase letters, digits, '-' and '_', " +
+                                    "starting with a letter or digit."
+                            }
+                        )
+                    },
+                    isError = !projectValid,
+                    singleLine = true,
+                )
+                OutlinedButton(
+                    onClick = {
+                        picker.launch(
+                            arrayOf(
+                                "application/x-yaml", "text/yaml",
+                                "text/plain", "*/*",
+                            )
+                        )
+                    },
+                ) { Text("Load .yml file from phone") }
+                fileError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedTextField(
+                    yaml, { yaml = it },
+                    label = { Text("docker-compose.yml") },
+                    supportingText = {
+                        Text(
+                            yamlError ?: "Looks like a compose file. " +
+                                "It is validated in the guest with " +
+                                "docker compose config before deploying."
+                        )
+                    },
+                    isError = yamlError != null,
+                    textStyle = MaterialTheme.typography.bodySmall
+                        .copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 320.dp),
+                )
+                Text(
+                    "Ports in the compose file publish inside the guest. " +
+                        "Phone port 8080 is already forwarded to guest " +
+                        "8080, so a service with \"8080:80\" opens at " +
+                        "http://127.0.0.1:8080. For any other guest " +
+                        "port, add a forward in the Ports tab.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Deploy can take several minutes under emulation " +
+                        "(image pulls + start). Progress is shown in " +
+                        "the Containers tab; buttons stay disabled " +
+                        "meanwhile. Stop it later with Compose down.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onDeploy(project.trim(), yaml) },
+                enabled = projectValid && yamlError == null,
+            ) { Text("Deploy") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

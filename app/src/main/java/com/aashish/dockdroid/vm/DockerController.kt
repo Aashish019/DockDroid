@@ -265,12 +265,86 @@ class DockerController(
         )
     }
 
-    suspend fun composeUp(projectDir: String = "/home/${config.sshUser}/compose"): SshResult =
-        exec(
-            "cd ${shellQuote(projectDir)} && docker compose up -d",
-            timeoutMs = DockerTimeouts.COMPOSE_UP_MS,
-            operation = "docker compose up",
+    /**
+     * Deploy a compose file end-to-end: write the YAML to
+     * ~/compose/<project>/docker-compose.yml (base64 transfer, see
+     * ComposeDeploy), validate with `docker compose config -q`
+     * (config errors are returned without deploying), then
+     * `docker compose -p <project> up -d`. The returned result is
+     * the failing step's, with stderr prefixed by the stage so the
+     * UI can show exactly what went wrong.
+     */
+    suspend fun deployCompose(project: String, yaml: String): SshResult {
+        val name = ComposeDeploy.validatedProjectName(project)
+        ComposeDeploy.checkComposeYaml(yaml)?.let {
+            return SshResult(1, "", it)
+        }
+        // Pulls need working DNS, same as deployImage.
+        try {
+            healGuestDnsIfNeeded()
+        } catch (e: Exception) {
+            Log.w("DockDroid", "guest DNS heal before compose deploy failed: ${e.message}")
+        }
+        val write = exec(
+            ComposeDeploy.buildWriteComposeCommand(
+                config.sshUser, name, ComposeDeploy.encodeYamlBase64(yaml),
+            ),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "write compose file for $name",
+            // A file write does not warm the container paths; keep
+            // the first-command allowance for the compose up itself.
+            firstCommandAllowance = false,
         )
+        if (!write.ok) {
+            return write.copy(
+                stderr = "Could not write compose file in guest: " +
+                    write.stderr.trim(),
+            )
+        }
+        val check = exec(
+            ComposeDeploy.buildComposeConfigCommand(config.sshUser, name),
+            timeoutMs = DockerTimeouts.COMPOSE_CONFIG_MS,
+            operation = "docker compose config ($name)",
+            firstCommandAllowance = false,
+        )
+        if (!check.ok) {
+            return check.copy(
+                stderr = "Compose file is invalid (docker compose config):\n" +
+                    (check.stderr + check.stdout).trim(),
+            )
+        }
+        return exec(
+            ComposeDeploy.buildComposeUpCommand(config.sshUser, name),
+            timeoutMs = DockerTimeouts.COMPOSE_UP_MS,
+            operation = "docker compose up $name (pull + start)",
+        )
+    }
+
+    /** `docker compose -p <project> down` in ~/compose/<project>. */
+    suspend fun composeDown(project: String): SshResult {
+        val name = ComposeDeploy.validatedProjectName(project)
+        return exec(
+            ComposeDeploy.buildComposeDownCommand(config.sshUser, name),
+            timeoutMs = DockerTimeouts.COMPOSE_DOWN_MS,
+            operation = "docker compose down $name",
+        )
+    }
+
+    /** Names of compose projects present under ~/compose in the guest. */
+    suspend fun listComposeProjects(): List<String> {
+        val result = exec(
+            ComposeDeploy.buildListProjectsCommand(config.sshUser),
+            timeoutMs = DockerTimeouts.LIST_MS,
+            operation = "list compose projects",
+            firstCommandAllowance = false,
+        )
+        if (!result.ok) {
+            throw SshException(
+                "Could not list compose projects: ${result.stderr.trim()}"
+            )
+        }
+        return ComposeDeploy.parseProjectList(result.stdout)
+    }
 
     /** Clean guest shutdown. QMP system_powerdown is tried first by the service. */
     suspend fun poweroff(): SshResult = exec(

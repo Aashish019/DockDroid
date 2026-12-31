@@ -19,6 +19,19 @@
 # Optional env:
 #   GUEST_DNS        resolver to pin in the guest (default: 10.0.2.3,
 #                    slirp DNS forwarder; must match VmConfig.guestDns)
+#   PREPULL_IMAGES   space-separated images to pull into the image at
+#                    build time, e.g. "nginx:alpine hello-world".
+#                    First deploy of a pre-pulled image skips the
+#                    registry pull — the main deploy cost under TCG
+#                    (hello-world pull+run measured 97s vs 50s cached;
+#                    nginx pull is larger). Cost: image size grows by
+#                    the layers (nginx:alpine ~20 MB compressed in
+#                    qcow2, estimate). Recommended for guest-v2.
+#   REGISTRY_MIRROR  optional Docker registry mirror URL written to
+#                    /etc/docker/daemon.json registry-mirrors. Only
+#                    helps if the mirror is genuinely closer/faster
+#                    from the phone network; unmeasured, off by
+#                    default.
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -229,6 +242,21 @@ if [ -e /home/docker/.ssh/authorized_keys ] || [ -e /root/.ssh/authorized_keys ]
   exit 1
 fi
 
+# --- Boot speed ----------------------------------------------------------------
+# Parallel OpenRC service startup: services with satisfied deps start
+# concurrently instead of strictly one-by-one. Under TCG every serial
+# second is multiplied, so this is a cheap win (exact saving
+# unmeasured; needs guest-v2 phone measurement — docs/SPEED.md).
+if grep -q '^#\?rc_parallel=' /etc/rc.conf; then
+  sed -i 's/^#\?rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf
+else
+  echo 'rc_parallel="YES"' >> /etc/rc.conf
+fi
+# Entropy: the app passes virtio-rng, so no haveged needed. Hostname
+# is static in the image; no DHCP hostname wait. fsck on a clean
+# shutdown is a no-op pass; unclean shutdowns still check (deliberate
+# — skipping fsck risks silent corruption after a killed QEMU).
+
 # --- Services ------------------------------------------------------------------
 # networking must also be in boot: the tiny cloud image only enables
 # it in default, and docker (boot) then fails with "cannot start
@@ -237,8 +265,28 @@ fi
 rc-update add networking boot || true
 rc-update add docker boot
 rc-update add sshd boot
+# Optional registry mirror (see header). Written before docker
+# starts so the daemon picks it up on first start too.
+if [ -n "${REGISTRY_MIRROR:-}" ]; then
+  mkdir -p /etc/docker
+  printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$REGISTRY_MIRROR" \
+    > /etc/docker/daemon.json
+  echo "Registry mirror configured: $REGISTRY_MIRROR"
+fi
 rc-service docker start || true
 rc-service sshd start || true
+
+# Pre-pull common images into the shipped image (see header). Needs
+# working DNS at build time; failure is loud but not fatal — the
+# image still works, first deploy just pulls as before.
+if [ -n "${PREPULL_IMAGES:-}" ]; then
+  for img in $PREPULL_IMAGES; do
+    echo "Pre-pulling $img ..."
+    docker pull "$img" || \
+      echo "WARNING: pre-pull of $img failed (continuing)" >&2
+  done
+  docker images || true
+fi
 
 # Key-only SSH: no password login, no root login. NOTE: this takes effect
 # on the next sshd restart/reboot, so a root SSH session used for image
