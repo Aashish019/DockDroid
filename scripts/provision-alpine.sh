@@ -42,28 +42,44 @@ https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/community
 EOF
 
 apk update
+# findmnt is its own Alpine subpackage (from util-linux) and is NOT in the
+# base image; without it the partition-grow below would silently skip.
 apk add docker docker-cli-compose openssh sudo \
-  cloud-utils-growpart e2fsprogs-extra
+  cloud-utils-growpart e2fsprogs-extra findmnt
 
 # --- Grow root filesystem to fill the disk -----------------------------------
 # build-alpine-image.sh qemu-img-resizes the qcow2 (default 8G), but the
 # partition/filesystem inside still has the base image's size until grown.
 # Best-effort and guarded: exact layout depends on the base image.
-ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+# Failures here are LOUD (stderr WARNING) but do not abort provisioning:
+# a small root fs is recoverable later, a half-provisioned image is not.
+echo "Root filesystem before grow:"
+df -h / || echo "WARNING: df -h / failed" >&2
+if ! command -v findmnt >/dev/null 2>&1; then
+  echo "WARNING: findmnt not found even after apk add — partition grow" >&2
+  echo "WARNING: SKIPPED. Root fs may be much smaller than the disk." >&2
+  ROOT_SRC=""
+else
+  ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+fi
 case "$ROOT_SRC" in
   /dev/vda[0-9]*|/dev/sda[0-9]*|/dev/nvme[0-9]n[0-9]p[0-9]*)
     DISK="$(printf '%s' "$ROOT_SRC" | sed -E 's/p?[0-9]+$//')"
     PART="$(printf '%s' "$ROOT_SRC" | grep -oE '[0-9]+$')"
     echo "Growing $ROOT_SRC (disk $DISK partition $PART) to fill the disk..."
-    growpart "$DISK" "$PART" || echo "growpart: nothing to grow or failed (continuing)"
-    resize2fs "$ROOT_SRC" || echo "resize2fs failed (continuing; check fs type)"
+    growpart "$DISK" "$PART" || \
+      echo "WARNING: growpart failed or nothing to grow (continuing)" >&2
+    resize2fs "$ROOT_SRC" || \
+      echo "WARNING: resize2fs failed (continuing; check fs type)" >&2
     ;;
   *)
-    echo "Root device '$ROOT_SRC' not recognised; skipping partition grow."
-    echo "Grow it manually if the disk was resized (growpart + resize2fs)."
+    echo "WARNING: root device '$ROOT_SRC' not recognised; partition" >&2
+    echo "WARNING: grow SKIPPED. Grow manually if the disk was resized" >&2
+    echo "WARNING: (growpart + resize2fs), then check df -h /." >&2
     ;;
 esac
-df -h / || true
+echo "Root filesystem after grow:"
+df -h / || echo "WARNING: df -h / failed" >&2
 
 # --- docker user ---------------------------------------------------------------
 # The app SSHes in as user "docker" (key auth only) and runs docker

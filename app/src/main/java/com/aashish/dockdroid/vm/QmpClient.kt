@@ -60,11 +60,11 @@ class QmpClient(private val socketFile: File) {
      * (human monitor) commands, reached through QMP's human-monitor-command.
      */
     suspend fun addHostForward(forward: PortForward) {
-        interpretHostFwdReply(humanMonitor(hostFwdAddCommand(forward)))
+        interpretHostFwdAddReply(humanMonitor(hostFwdAddCommand(forward)))
     }
 
     suspend fun removeHostForward(forward: PortForward) {
-        interpretHostFwdReply(humanMonitor(hostFwdRemoveCommand(forward)))
+        interpretHostFwdRemoveReply(humanMonitor(hostFwdRemoveCommand(forward)))
     }
 
     private suspend fun humanMonitor(commandLine: String): String {
@@ -118,14 +118,32 @@ class QmpClient(private val socketFile: File) {
             "hostfwd_remove net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}"
 
         /**
-         * HMP has no structured errors: hostfwd_add/remove print nothing
-         * on success and an error message (returned as the QMP "return"
-         * string) on failure. Treat any output as failure so callers do
-         * not persist a forward QEMU rejected. Pure, unit-tested.
+         * HMP has no structured errors, and add/remove report success
+         * differently (verified on QEMU 8.2.2):
+         *  - hostfwd_add prints NOTHING on success; any output is an error.
+         *  - hostfwd_remove prints e.g.
+         *    "host forwarding rule for tcp:127.0.0.1:9000 removed" on
+         *    success, and an error containing "not found" when the rule
+         *    does not exist.
+         * Treating remove's success line as an error made every removal
+         * "fail" in the UI even though QEMU had removed the rule.
+         * Pure helpers, unit-tested with the real reply strings.
          */
-        fun interpretHostFwdReply(reply: String) {
+        fun interpretHostFwdAddReply(reply: String) {
             val text = reply.trim()
             if (text.isNotEmpty()) throw QmpException(text)
+        }
+
+        fun interpretHostFwdRemoveReply(reply: String) {
+            val text = reply.trim()
+            // Success is exactly the "... removed" confirmation. Anything
+            // else — "not found", empty, or unexpected output — is a
+            // failure, so callers do not drop a forward QEMU still has.
+            if (!text.endsWith("removed")) {
+                throw QmpException(
+                    text.ifEmpty { "hostfwd_remove returned no confirmation" }
+                )
+            }
         }
 
         /** Pure helper, unit-tested. */

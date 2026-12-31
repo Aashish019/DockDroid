@@ -122,15 +122,45 @@ class QmpAndQemuCommandTest {
     }
 
     @Test
-    fun `empty hmp hostfwd reply is success`() {
-        QmpClient.interpretHostFwdReply("")
-        QmpClient.interpretHostFwdReply("  \r\n")
+    fun `empty hmp hostfwd add reply is success`() {
+        QmpClient.interpretHostFwdAddReply("")
+        QmpClient.interpretHostFwdAddReply("  \r\n")
     }
 
     @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
-    fun `non-empty hmp hostfwd reply is failure`() {
+    fun `non-empty hmp hostfwd add reply is failure`() {
         // HMP reports hostfwd errors as output text, not QMP errors;
         // treating this as success saved forwards QEMU had rejected.
-        QmpClient.interpretHostFwdReply("Could not set up host forwarding rule")
+        QmpClient.interpretHostFwdAddReply("Could not set up host forwarding rule")
+    }
+
+    @Test
+    fun `hmp hostfwd remove removed reply is success`() {
+        // Real QEMU 8.2.2 success output. Treating this as an error made
+        // every removal fail in the UI even though the rule was removed.
+        QmpClient.interpretHostFwdRemoveReply(
+            "host forwarding rule for tcp:127.0.0.1:9000 removed"
+        )
+        QmpClient.interpretHostFwdRemoveReply(
+            "host forwarding rule for tcp:127.0.0.1:9000 removed\r\n"
+        )
+    }
+
+    @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
+    fun `hmp hostfwd remove not found reply is failure`() {
+        QmpClient.interpretHostFwdRemoveReply(
+            "host forwarding rule for tcp:127.0.0.1:9000 not found"
+        )
+    }
+
+    @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
+    fun `empty hmp hostfwd remove reply is failure`() {
+        // Remove always confirms with "... removed"; silence is not success.
+        QmpClient.interpretHostFwdRemoveReply("")
+    }
+
+    @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
+    fun `unexpected hmp hostfwd remove reply is failure`() {
+        QmpClient.interpretHostFwdRemoveReply("invalid command")
     }
 }

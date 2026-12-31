@@ -195,21 +195,47 @@ class QemuVmService : Service() {
             cleanupAfterExit()
             return
         }
+        // Stopping while the guest is still booting (STARTING, or RUNNING
+        // but Docker not READY yet) is different: the QMP socket may not
+        // exist yet, and ACPI powerdown is often ignored by firmware /
+        // early boot. Waiting the full clean-shutdown grace then just
+        // leaves the user staring at STOPPING for 30 s before the kill
+        // they asked for. Retry QMP briefly, then use a short grace.
+        // A READY guest keeps the full clean ACPI path unchanged.
+        val statusBeforeStop = VmRepository.state.value.status
+        val earlyStop = statusBeforeStop == VmStatus.STARTING ||
+            statusBeforeStop == VmStatus.RUNNING
         VmRepository.setStatus(VmStatus.STOPPING, "Shutting the guest down cleanly…")
         updateNotification("Shutting down Alpine VM…")
 
-        // 1) Clean ACPI shutdown via QMP.
-        val qmpOk = try {
-            QmpClient(paths.qmpSocket).systemPowerdown()
-            true
-        } catch (e: Exception) {
-            appendLog("QMP system_powerdown failed (${e.message}); falling back to signals.")
-            false
+        // 1) Clean ACPI shutdown via QMP, retrying briefly on early stop
+        //    until the socket appears (or QEMU exits on its own).
+        var qmpOk = false
+        var lastQmpError: String? = null
+        val qmpDeadline = System.currentTimeMillis() +
+            if (earlyStop) EARLY_STOP_QMP_RETRY_MS else 0L
+        while (process.isAlive) {
+            try {
+                QmpClient(paths.qmpSocket).systemPowerdown()
+                qmpOk = true
+                break
+            } catch (e: Exception) {
+                lastQmpError = e.message
+                if (System.currentTimeMillis() >= qmpDeadline) break
+                delay(500)
+            }
+        }
+        if (!qmpOk && process.isAlive) {
+            appendLog(
+                "QMP system_powerdown failed ($lastQmpError); falling back to signals."
+            )
         }
 
-        // 2) Give the guest time to power off.
+        // 2) Give the guest time to power off — short grace on early stop,
+        //    full grace for a READY guest doing a clean shutdown.
+        val graceMs = if (earlyStop) EARLY_STOP_GRACE_MS else SHUTDOWN_TIMEOUT_MS
         val exited = withContext(Dispatchers.IO) {
-            val deadline = System.currentTimeMillis() + SHUTDOWN_TIMEOUT_MS
+            val deadline = System.currentTimeMillis() + graceMs
             while (process.isAlive && System.currentTimeMillis() < deadline) delay(250)
             !process.isAlive
         }
@@ -448,6 +474,10 @@ class QemuVmService : Service() {
         private const val CHANNEL_ID = "alpine_vm"
         private const val NOTIFICATION_ID = 1001
         private const val SHUTDOWN_TIMEOUT_MS = 30_000L
+        // Early stop (guest still booting): retry QMP until its socket
+        // appears, then only a short grace before destroy().
+        private const val EARLY_STOP_QMP_RETRY_MS = 5_000L
+        private const val EARLY_STOP_GRACE_MS = 8_000L
         private const val WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours
         private const val READY_POLL_INTERVAL_MS = 5_000L
         private const val READY_POLL_MAX_INTERVAL_MS = 30_000L
