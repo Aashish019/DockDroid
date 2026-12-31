@@ -26,9 +26,34 @@ class DockerController(
     private val config: VmConfig = VmConfig.DEFAULT,
 ) {
 
-    suspend fun exec(command: String, timeoutMs: Int = DEFAULT_TIMEOUT_MS): SshResult =
+    /**
+     * Run [command] over SSH with an overall [timeoutMs] budget covering
+     * connect + channel + execution. Connect attempts are capped at
+     * [DockerTimeouts.SSH_CONNECT_MS] inside that budget so a dead guest
+     * fails fast while a slow-but-alive command gets the full budget.
+     * [operation] is the human label used in the timeout message.
+     */
+    suspend fun exec(
+        command: String,
+        timeoutMs: Int = DockerTimeouts.DEFAULT_MS,
+        operation: String = "the Docker command",
+    ): SshResult =
         withContext(Dispatchers.IO) {
-            val session = connect(timeoutMs)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            fun remainingMs(): Int =
+                (deadline - System.currentTimeMillis()).coerceAtLeast(1).toInt()
+            fun connectBudgetMs(): Int =
+                minOf(DockerTimeouts.SSH_CONNECT_MS, remainingMs())
+            val session = try {
+                connect(connectBudgetMs(), timeoutMs)
+            } catch (e: Exception) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw SshTimeoutException(
+                        DockerTimeouts.timeoutMessage(operation, timeoutMs)
+                    )
+                }
+                throw e
+            }
             try {
                 val channel = session.openChannel("exec") as ChannelExec
                 channel.setCommand(command)
@@ -36,12 +61,13 @@ class DockerController(
                 val stderr = ByteArrayOutputStream()
                 channel.outputStream = stdout
                 channel.setErrStream(stderr)
-                channel.connect(timeoutMs)
-                val deadline = System.currentTimeMillis() + timeoutMs
+                channel.connect(connectBudgetMs())
                 while (!channel.isClosed) {
                     if (System.currentTimeMillis() > deadline) {
                         channel.disconnect()
-                        throw SshException("Timed out after ${timeoutMs}ms: $command")
+                        throw SshTimeoutException(
+                            DockerTimeouts.timeoutMessage(operation, timeoutMs)
+                        )
                     }
                     Thread.sleep(50)
                 }
@@ -53,7 +79,7 @@ class DockerController(
             }
         }
 
-    private fun connect(timeoutMs: Int): Session {
+    private fun connect(connectTimeoutMs: Int, overallTimeoutMs: Int): Session {
         if (!paths.sshPrivateKey.exists()) {
             throw SshException(
                 "SSH private key missing at ${paths.sshPrivateKey}. " +
@@ -76,37 +102,62 @@ class DockerController(
         }
         props["PreferredAuthentications"] = "publickey"
         session.setConfig(props)
-        session.connect(timeoutMs)
+        // JSch read timeout must cover the whole slow command, not just
+        // the connect attempt, or it would abort a healthy long pull.
+        session.timeout = overallTimeoutMs
+        session.connect(connectTimeoutMs)
         return session
     }
 
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(): Boolean = try {
-        exec("docker info --format '{{.ServerVersion}}'", timeoutMs = 15_000).ok
+        exec(
+            "docker info --format '{{.ServerVersion}}'",
+            timeoutMs = DockerTimeouts.READY_PROBE_MS,
+            operation = "Docker readiness check",
+        ).ok
     } catch (e: Exception) {
         false
     }
 
     suspend fun listContainers(): List<DockerContainer> {
         // One JSON object per line: {{json .}} is Docker's own format verb.
-        val result = exec("docker ps -a --format '{{json .}}'")
+        val result = exec(
+            "docker ps -a --format '{{json .}}'",
+            timeoutMs = DockerTimeouts.LIST_MS,
+            operation = "docker ps (list containers)",
+        )
         if (!result.ok) throw SshException("docker ps failed: ${result.stderr.trim()}")
         return parseDockerPsJsonLines(result.stdout)
     }
 
     suspend fun startContainer(idOrName: String): SshResult =
-        exec("docker start ${shellQuote(validatedContainerRef(idOrName))}")
+        exec(
+            "docker start ${shellQuote(validatedContainerRef(idOrName))}",
+            timeoutMs = DockerTimeouts.START_MS,
+            operation = "docker start $idOrName",
+        )
 
     suspend fun stopContainer(idOrName: String): SshResult =
-        exec("docker stop ${shellQuote(validatedContainerRef(idOrName))}", timeoutMs = 60_000)
+        exec(
+            "docker stop ${shellQuote(validatedContainerRef(idOrName))}",
+            timeoutMs = DockerTimeouts.STOP_MS,
+            operation = "docker stop $idOrName",
+        )
 
     suspend fun restartContainer(idOrName: String): SshResult =
-        exec("docker restart ${shellQuote(validatedContainerRef(idOrName))}", timeoutMs = 60_000)
+        exec(
+            "docker restart ${shellQuote(validatedContainerRef(idOrName))}",
+            timeoutMs = DockerTimeouts.RESTART_MS,
+            operation = "docker restart $idOrName",
+        )
 
     suspend fun containerLogs(idOrName: String, tail: Int = 200): String {
         val result = exec(
             "docker logs --tail ${tail.coerceIn(1, 2000)} " +
-                shellQuote(validatedContainerRef(idOrName))
+                shellQuote(validatedContainerRef(idOrName)),
+            timeoutMs = DockerTimeouts.LOGS_MS,
+            operation = "docker logs $idOrName",
         )
         // docker logs writes container stderr to our stderr; show both.
         return (result.stdout + result.stderr).trim()
@@ -122,30 +173,65 @@ class DockerController(
         containerName: String,
         hostPort: Int? = null,
         containerPort: Int? = null,
-    ): SshResult {
-        val safeImage = validatedImageRef(image)
-        val safeName = validatedContainerRef(containerName)
-        val publish = if (hostPort != null && containerPort != null) {
-            require(hostPort in 1..65535 && containerPort in 1..65535) { "Port out of range" }
-            " -p $hostPort:$containerPort"
-        } else ""
-        return exec(
-            "docker run -d --name ${shellQuote(safeName)}$publish ${shellQuote(safeImage)}",
-            timeoutMs = 300_000, // first pull over emulated networking is slow
+        networkMode: DockerNetworkMode = DockerNetworkMode.BRIDGE,
+    ): SshResult =
+        exec(
+            buildDeployCommand(image, containerName, hostPort, containerPort, networkMode),
+            // First pull + run of even hello-world took 97s on the
+            // author's phone; bigger images need several minutes.
+            timeoutMs = DockerTimeouts.DEPLOY_MS,
+            operation = "deploy $image (pull + start)",
         )
-    }
 
     suspend fun composeUp(projectDir: String = "/home/${config.sshUser}/compose"): SshResult =
         exec(
             "cd ${shellQuote(projectDir)} && docker compose up -d",
-            timeoutMs = 300_000,
+            timeoutMs = DockerTimeouts.COMPOSE_UP_MS,
+            operation = "docker compose up",
         )
 
     /** Clean guest shutdown. QMP system_powerdown is tried first by the service. */
-    suspend fun poweroff(): SshResult = exec("sudo poweroff", timeoutMs = 15_000)
+    suspend fun poweroff(): SshResult = exec(
+        "sudo poweroff",
+        timeoutMs = DockerTimeouts.POWEROFF_MS,
+        operation = "guest poweroff",
+    )
 
     companion object {
-        private const val DEFAULT_TIMEOUT_MS = 30_000
+        /**
+         * Build the `docker run -d` deploy command. Pure, unit-tested.
+         *
+         * BRIDGE (default): publish [hostPort]:[containerPort] inside the
+         * guest, e.g. nginx `-p 8080:80`, reached from the phone via the
+         * QEMU 8080 -> guest 8080 forward.
+         * HOST: `--network=host`, no `-p` (Docker ignores/rejects port
+         * publishing with host networking). The container shares the
+         * guest network namespace, so it must itself listen on the guest
+         * port the phone forwards to (8080) — stock nginx listens on 80,
+         * so it needs a config change to `listen 8080;` in host mode.
+         */
+        fun buildDeployCommand(
+            image: String,
+            containerName: String,
+            hostPort: Int? = null,
+            containerPort: Int? = null,
+            networkMode: DockerNetworkMode = DockerNetworkMode.BRIDGE,
+        ): String {
+            val safeImage = validatedImageRef(image)
+            val safeName = validatedContainerRef(containerName)
+            val net = when (networkMode) {
+                DockerNetworkMode.BRIDGE -> {
+                    if (hostPort != null && containerPort != null) {
+                        require(hostPort in 1..65535 && containerPort in 1..65535) {
+                            "Port out of range"
+                        }
+                        " -p $hostPort:$containerPort"
+                    } else ""
+                }
+                DockerNetworkMode.HOST -> " --network=host"
+            }
+            return "docker run -d --name ${shellQuote(safeName)}$net ${shellQuote(safeImage)}"
+        }
 
         private val CONTAINER_REF = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
         // [registry[:port]/]repository[:tag][@sha256:digest]
@@ -191,3 +277,9 @@ class DockerController(
 }
 
 class SshException(message: String) : Exception(message)
+
+/** SSH/Docker command exceeded its (generous) slow-guest budget. */
+class SshTimeoutException(message: String) : Exception(message)
+
+/** Docker networking for deployed containers. See buildDeployCommand. */
+enum class DockerNetworkMode { BRIDGE, HOST }

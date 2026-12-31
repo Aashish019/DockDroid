@@ -38,6 +38,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,8 +54,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aashish.dockdroid.vm.DockerContainer
+import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.VmStatus
 import com.aashish.dockdroid.vm.VmUiState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -141,9 +144,13 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                         )
                     }
                 }
+                BusyBanner(state)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (state.isRunning) {
-                        Button(onClick = vm::stopVm) { Text("Stop VM") }
+                        Button(
+                            onClick = vm::stopVm,
+                            enabled = state.status != VmStatus.STOPPING,
+                        ) { Text("Stop VM") }
                         OutlinedButton(onClick = vm::openWebPort) { Text("Open :8080") }
                     } else {
                         Button(
@@ -188,12 +195,18 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                 if (state.setup.canProvision &&
                     state.status != VmStatus.PROVISIONING
                 ) {
-                    Button(onClick = vm::provisionImage) {
+                    Button(
+                        onClick = vm::provisionImage,
+                        enabled = "provision" !in state.busyActions,
+                    ) {
                         Text("Download guest image + firmware")
                     }
                 }
                 if (!state.setup.sshKeyPresent) {
-                    OutlinedButton(onClick = vm::generateSshKey) {
+                    OutlinedButton(
+                        onClick = vm::generateSshKey,
+                        enabled = "keygen" !in state.busyActions,
+                    ) {
                         Text("Generate SSH key")
                     }
                 }
@@ -223,21 +236,58 @@ private fun CheckRow(label: String, ok: Boolean) {
     Text(if (ok) "✓  $label" else "✗  $label")
 }
 
+/**
+ * Progress banner for slow in-flight actions. Container actions take
+ * tens of seconds to minutes under TCG (cached hello-world: 50s), so
+ * show what is running and for how long, and keep buttons disabled
+ * (see call sites) to block double taps.
+ */
+@Composable
+private fun BusyBanner(state: VmUiState) {
+    if (state.busyActions.isEmpty()) return
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(state.busyActions.keys) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            state.busyActions.values.sortedBy { it.startedAtMs }.forEach { busy ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator()
+                    Text(busy.statusText(nowMs))
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     var showDeploy by remember { mutableStateOf(false) }
     var logsFor by remember { mutableStateOf<DockerContainer?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val mutatingBusy = state.containerActionBusy
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = vm::refreshContainers, enabled = state.status == VmStatus.READY) {
+            Button(
+                onClick = vm::refreshContainers,
+                enabled = state.status == VmStatus.READY &&
+                    !state.containersLoading && !mutatingBusy,
+            ) {
                 Icon(Icons.Filled.Refresh, contentDescription = null)
                 Text(" Refresh")
             }
-            OutlinedButton(onClick = { showDeploy = true }, enabled = state.status == VmStatus.READY) {
+            OutlinedButton(
+                onClick = { showDeploy = true },
+                enabled = state.status == VmStatus.READY && !mutatingBusy,
+            ) {
                 Text("Deploy image")
             }
         }
+        BusyBanner(state)
         if (state.status != VmStatus.READY) {
             Text("Start the VM and wait for Docker to answer over SSH first.")
         }
@@ -250,20 +300,28 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
                         Text(container.name, style = MaterialTheme.typography.titleMedium)
                         Text("${container.image} · ${container.state} · ${container.status}")
                         if (container.ports.isNotBlank()) Text(container.ports)
+                        val thisBusy = "container:${container.id}" in state.busyActions
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (thisBusy) CircularProgressIndicator()
                             if (container.isRunning) {
-                                TextButton(onClick = { vm.containerAction("stop", container.id) }) {
-                                    Text("Stop")
-                                }
-                                TextButton(onClick = { vm.containerAction("restart", container.id) }) {
-                                    Text("Restart")
-                                }
+                                TextButton(
+                                    onClick = { vm.containerAction("stop", container.id) },
+                                    enabled = !mutatingBusy,
+                                ) { Text("Stop") }
+                                TextButton(
+                                    onClick = { vm.containerAction("restart", container.id) },
+                                    enabled = !mutatingBusy,
+                                ) { Text("Restart") }
                             } else {
-                                TextButton(onClick = { vm.containerAction("start", container.id) }) {
-                                    Text("Start")
-                                }
+                                TextButton(
+                                    onClick = { vm.containerAction("start", container.id) },
+                                    enabled = !mutatingBusy,
+                                ) { Text("Start") }
                             }
-                            TextButton(onClick = { logsFor = container }) { Text("Logs") }
+                            TextButton(
+                                onClick = { logsFor = container },
+                                enabled = "logs:${container.id}" !in state.busyActions,
+                            ) { Text("Logs") }
                         }
                     }
                 }
@@ -274,9 +332,9 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     if (showDeploy) {
         DeployDialog(
             onDismiss = { showDeploy = false },
-            onDeploy = { image, name, hostPort, containerPort ->
+            onDeploy = { image, name, hostPort, containerPort, networkMode ->
                 showDeploy = false
-                vm.deployImage(image, name, hostPort, containerPort)
+                vm.deployImage(image, name, hostPort, containerPort, networkMode)
             },
         )
     }
@@ -288,12 +346,16 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
 @Composable
 private fun DeployDialog(
     onDismiss: () -> Unit,
-    onDeploy: (image: String, name: String, hostPort: Int?, containerPort: Int?) -> Unit,
+    onDeploy: (
+        image: String, name: String, hostPort: Int?, containerPort: Int?,
+        networkMode: DockerNetworkMode,
+    ) -> Unit,
 ) {
     var image by remember { mutableStateOf("nginx:alpine") }
     var name by remember { mutableStateOf("nginx") }
     var hostPort by remember { mutableStateOf("8080") }
     var containerPort by remember { mutableStateOf("80") }
+    var hostNetwork by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -302,12 +364,38 @@ private fun DeployDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(image, { image = it }, label = { Text("Image") })
                 OutlinedTextField(name, { name = it }, label = { Text("Container name") })
-                OutlinedTextField(hostPort, { hostPort = it }, label = { Text("Guest port (optional)") })
-                OutlinedTextField(containerPort, { containerPort = it }, label = { Text("Container port") })
+                OutlinedTextField(
+                    hostPort, { hostPort = it },
+                    label = { Text("Guest port (optional)") },
+                    enabled = !hostNetwork,
+                )
+                OutlinedTextField(
+                    containerPort, { containerPort = it },
+                    label = { Text("Container port") },
+                    enabled = !hostNetwork,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Switch(checked = hostNetwork, onCheckedChange = { hostNetwork = it })
+                    Text("Host networking (--network=host)")
+                }
                 Text(
-                    "Equivalent to: docker run -d --name nginx -p 8080:80 nginx:alpine. " +
-                        "Phone port 8080 is forwarded to guest 8080, so open " +
-                        "http://127.0.0.1:8080 in the phone browser.",
+                    if (hostNetwork) {
+                        "Equivalent to: docker run -d --name nginx --network=host " +
+                            "nginx:alpine. No -p publishing: the container shares " +
+                            "the guest network and must itself listen on guest " +
+                            "8080 (stock nginx listens on 80, so it needs " +
+                            "\"listen 8080;\" config) for the phone 8080 forward."
+                    } else {
+                        "Equivalent to: docker run -d --name nginx -p 8080:80 nginx:alpine. " +
+                            "Phone port 8080 is forwarded to guest 8080, so open " +
+                            "http://127.0.0.1:8080 in the phone browser."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "Deploy can take several minutes under emulation " +
+                        "(image pull + start). Progress is shown in the " +
+                        "Containers tab; buttons stay disabled meanwhile.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -317,7 +405,10 @@ private fun DeployDialog(
                 onClick = {
                     onDeploy(
                         image.trim(), name.trim(),
-                        hostPort.toIntOrNull(), containerPort.toIntOrNull(),
+                        if (hostNetwork) null else hostPort.toIntOrNull(),
+                        if (hostNetwork) null else containerPort.toIntOrNull(),
+                        if (hostNetwork) DockerNetworkMode.HOST
+                        else DockerNetworkMode.BRIDGE,
                     )
                 }
             ) { Text("Deploy") }
@@ -328,7 +419,9 @@ private fun DeployDialog(
 
 @Composable
 private fun ContainerLogsDialog(container: DockerContainer, vm: VmViewModel, onDismiss: () -> Unit) {
-    var logs by remember { mutableStateOf("Loading…") }
+    var logs by remember {
+        mutableStateOf("Loading… fetching logs can take a minute under emulation.")
+    }
     val scope = rememberCoroutineScope()
     LaunchedEffect(container.id) {
         scope.launch { logs = vm.containerLogs(container.id) }
@@ -337,13 +430,16 @@ private fun ContainerLogsDialog(container: DockerContainer, vm: VmViewModel, onD
         onDismissRequest = onDismiss,
         title = { Text("Logs: ${container.name}") },
         text = {
-            SelectionContainer {
-                Text(
-                    logs.ifBlank { "(no logs)" },
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (logs.startsWith("Loading")) CircularProgressIndicator()
+                SelectionContainer {
+                    Text(
+                        logs.ifBlank { "(no logs)" },
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                )
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    )
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
@@ -361,6 +457,7 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                 "new forwards apply immediately via QMP hostfwd_add — no reboot.",
             style = MaterialTheme.typography.bodySmall,
         )
+        BusyBanner(state)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.portForwards, key = { it.hostPort }) { forward ->
                 Card(Modifier.fillMaxWidth()) {
@@ -373,7 +470,11 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                                 if (forward.builtIn) "  (built-in)" else ""
                         )
                         if (!forward.builtIn) {
-                            IconButton(onClick = { vm.removePortForward(forward) }) {
+                            IconButton(
+                                onClick = { vm.removePortForward(forward) },
+                                enabled = "port:remove:${forward.hostPort}" !in
+                                    state.busyActions,
+                            ) {
                                 Icon(Icons.Filled.Delete, contentDescription = "Remove forward")
                             }
                         }

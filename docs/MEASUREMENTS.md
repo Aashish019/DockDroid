@@ -117,3 +117,109 @@ Or open `http://127.0.0.1:8080` in the phone browser. Clean up with
 
 Plus: phone model, RAM given to the VM (2048 MB reference), and
 whether anything else heavy was running on the phone.
+
+## Phone baseline (measured 2026-12-31)
+
+Author's phone, Termux, aarch64 guest, **2 vCPU**, **2048 MB** RAM:
+
+| Measurement | Value |
+|---|---|
+| `docker run --rm hello-world` first run (with pull) | **1m37s (97 s)** |
+| `docker run --rm hello-world` second run (cached) | **50 s** |
+
+Conclusion: container actions are slow under TCG. The app therefore
+uses generous per-operation SSH timeouts (ps/logs 90 s, start/stop
+180 s, restart 240 s, deploy/compose 600 s — see `DockerTimeouts`),
+shows progress with elapsed time, and blocks double taps while an
+action is in flight.
+
+## Comparison test A: `-smp 4` vs `-smp 2`
+
+The app defaults to `-smp 4` (`VmConfig.vcpus = 4`). To decide whether
+that beats the 2 vCPU baseline, rerun the exact same measurements with
+only the vCPU count changed. Keep RAM (2048 MB), disk, and forwards
+identical, and let the phone cool / close heavy apps between runs.
+
+```bash
+# Termux: same launch as section 1, but -smp 4 (baseline was -smp 2):
+date '+QEMU start: %H:%M:%S'
+time qemu-system-aarch64 \
+  -machine virt -accel tcg,thread=multi -cpu max \
+  -smp 4 -m 2048 \
+  -bios "$EFI" \
+  -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
+  -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
+  -device virtio-net-pci,netdev=net0,romfile= \
+  -device virtio-rng-pci,romfile= \
+  -nographic
+```
+
+Then inside the guest (SSH), same as section 2. For a true first run,
+remove the image first:
+
+```bash
+docker rmi hello-world   # force pull on next run; ignore error if absent
+time docker run --rm hello-world   # first run (pull)
+time docker run --rm hello-world   # second run (cached)
+```
+
+Fill in and compare against the baseline. More vCPUs can help parallel
+guest work, but under TCG they also contend for the phone's real
+cores — measurement decides, not assumption.
+
+| Measurement | -smp 2 (baseline) | -smp 4 |
+|---|---|---|
+| Boot: QEMU start → `login:` prompt | ___ s | ___ s |
+| `docker run --rm hello-world` first run (pull) | 97 s | ___ s |
+| `docker run --rm hello-world` second run (cached) | 50 s | ___ s |
+| `curl http://127.0.0.1:8080/` from phone | ___ s | ___ s |
+
+## Comparison test B: `--network=host` vs bridge `-p 8080:80`
+
+Default (bridge): `docker run -d --name nginx -p 8080:80 nginx:alpine`
+publishes guest 8080 → container 80; phone 8080 forwards to guest
+8080. Docker sets up NAT/iptables in the guest for every published
+port, which costs emulated CPU.
+
+Host networking skips that NAT: the container shares the guest network
+namespace. Trade-offs:
+
+- Pro: less guest CPU per connection; container sees guest interfaces
+  directly; no port-publishing rules to create at start.
+- Con: no isolation — the container can bind any guest port and reach
+  guest services (including sshd) as if local; port conflicts are
+  with the guest itself; `-p` publishing is ignored/not allowed.
+- **Port gotcha:** with `--network=host` the app must itself listen on
+  guest **8080** for the phone forward. Stock `nginx:alpine` listens
+  on **80**, so plain host-mode nginx is reachable inside the guest at
+  `http://127.0.0.1:80/` but NOT via phone 8080 until nginx is
+  configured with `listen 8080;`.
+
+Test commands (inside the guest):
+
+```bash
+# Timing, host vs bridge (cached image):
+time docker run --rm hello-world
+time docker run --rm --network=host hello-world
+
+# nginx host mode: listens on guest 80 (stock config)
+docker rm -f nginx 2>/dev/null
+docker run -d --name nginx --network=host nginx:alpine
+time curl -s http://127.0.0.1:80/ | head     # guest-local: works
+# From Termux on the phone this will NOT answer yet (forward is 8080):
+time curl -s --max-time 10 http://127.0.0.1:8080/ | head
+
+# nginx host mode on guest 8080 (what the phone forward needs):
+docker rm -f nginx
+docker run -d --name nginx --network=host nginx:alpine \
+  sh -c 'sed -i "s/listen[[:space:]]*80;/listen 8080;/" /etc/nginx/conf.d/default.conf && nginx -g "daemon off;"'
+time curl -s http://127.0.0.1:8080/ | head   # guest-local
+# Then from Termux on the phone:
+time curl -s http://127.0.0.1:8080/ | head   # via 8080 -> guest 8080
+docker rm -f nginx
+```
+
+The app's Deploy dialog offers both: bridge with `-p 8080:80` is the
+default; the "Host networking" switch produces
+`docker run -d --name nginx --network=host nginx:alpine` (remember the
+`listen 8080;` requirement above).

@@ -4,6 +4,13 @@ import java.io.File
 
 /** Static configuration for the guest. Kept in one place on purpose. */
 data class VmConfig(
+    /**
+     * QEMU `-smp` value. Default 4. The author's phone baseline was
+     * measured at 2 vCPU (hello-world pull 1m37s, cached 50s);
+     * docs/MEASUREMENTS.md has the -smp 4 comparison protocol. Keep 4
+     * until measurements say otherwise — more vCPUs help parallel
+     * guest work but contend for phone cores under TCG.
+     */
     val vcpus: Int = 4,
     val ramMb: Int = 2048,
     val sshHostPort: Int = 2222,
@@ -139,7 +146,20 @@ data class VmUiState(
     ),
     val provisionProgress: Float? = null,
     val logTail: String = "",
+    /**
+     * In-flight slow actions by key (e.g. "container:<id>",
+     * "deploy", "refresh", "logs:<id>", "port:add"). Container actions
+     * take tens of seconds to minutes under TCG (cached hello-world:
+     * 50s on the author's phone), so the UI shows progress + elapsed
+     * time and disables buttons to block double taps.
+     */
+    val busyActions: Map<String, BusyAction> = emptyMap(),
 ) {
+    /** Any mutating container action/deploy currently running. */
+    val containerActionBusy: Boolean
+        get() = busyActions.keys.any {
+            it.startsWith("container:") || it == "deploy"
+        }
     val isRunning: Boolean
         get() = status == VmStatus.RUNNING || status == VmStatus.READY ||
             status == VmStatus.STARTING

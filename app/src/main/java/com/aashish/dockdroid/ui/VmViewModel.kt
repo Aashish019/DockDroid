@@ -6,7 +6,10 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aashish.dockdroid.vm.AssetProvisioner
+import com.aashish.dockdroid.vm.BusyAction
 import com.aashish.dockdroid.vm.DockerController
+import com.aashish.dockdroid.vm.DockerNetworkMode
+import com.aashish.dockdroid.vm.InFlightActions
 import com.aashish.dockdroid.vm.PortForward
 import com.aashish.dockdroid.vm.QemuVmService
 import com.aashish.dockdroid.vm.QmpClient
@@ -33,6 +36,39 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     private val provisioner = AssetProvisioner(application, paths)
     private val docker = DockerController(paths)
     private val qmp = QmpClient(paths.qmpSocket)
+
+    /**
+     * Duplicate-action guard, independent of button enabled state: a
+     * double tap (or a tap racing recomposition) must never launch a
+     * second SSH command against the slow guest. Mutating container
+     * actions and deploy share the "container:"/"deploy" space and are
+     * serialised — parallel Docker commands would only contend for the
+     * emulated CPU. Every acquire is released in a finally block.
+     */
+    private val inFlight = InFlightActions()
+
+    private fun tryBegin(key: String, label: String): Boolean {
+        if (!inFlight.tryAcquire(key)) {
+            _snackbar.value = "Already in progress — please wait for it to finish."
+            return false
+        }
+        VmRepository.update {
+            it.copy(
+                busyActions = it.busyActions +
+                    (key to BusyAction(key, label, System.currentTimeMillis()))
+            )
+        }
+        return true
+    }
+
+    private fun endAction(key: String) {
+        inFlight.release(key)
+        VmRepository.update { it.copy(busyActions = it.busyActions - key) }
+    }
+
+    /** True if a mutating container action/deploy is already running. */
+    private fun mutatingBusy(): Boolean =
+        inFlight.anyBusyWithPrefix("container:") || inFlight.isBusy("deploy")
 
     init {
         refreshSetup()
@@ -64,7 +100,9 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
      * already done, so this is safe to tap again after an interruption.
      */
     fun provisionImage() {
+        if (!tryBegin("provision", "Downloading guest image + firmware")) return
         viewModelScope.launch {
+            try {
             VmRepository.update {
                 it.copy(status = VmStatus.PROVISIONING, provisionProgress = 0f)
             }
@@ -96,10 +134,14 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     VmRepository.setStatus(VmStatus.ERROR, e.message ?: "Provisioning failed")
                 },
             )
+            } finally {
+                endAction("provision")
+            }
         }
     }
 
     fun generateSshKey() {
+        if (!tryBegin("keygen", "Generating SSH key")) return
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { SshKeyManager(paths).ensureKeyPair() }
@@ -107,6 +149,8 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 refreshSetup()
             } catch (e: Exception) {
                 _snackbar.value = "Could not generate SSH key: ${e.message}"
+            } finally {
+                endAction("keygen")
             }
         }
     }
@@ -129,54 +173,99 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     // --- Containers --------------------------------------------------------
 
     fun refreshContainers() {
+        if (!tryBegin("refresh", "Listing containers")) return
         viewModelScope.launch {
             VmRepository.update { it.copy(containersLoading = true) }
             try {
                 val containers = docker.listContainers()
-                VmRepository.update { it.copy(containers = containers, containersLoading = false) }
+                VmRepository.update { it.copy(containers = containers) }
             } catch (e: Exception) {
-                VmRepository.update { it.copy(containersLoading = false) }
                 _snackbar.value = "Could not list containers: ${e.message}"
+            } finally {
+                VmRepository.update { it.copy(containersLoading = false) }
+                endAction("refresh")
             }
         }
     }
 
     fun containerAction(action: String, idOrName: String) {
+        if (mutatingBusy()) {
+            _snackbar.value =
+                "Another container action is still running — " +
+                    "actions are slow under emulation, please wait."
+            return
+        }
+        val label = when (action) {
+            "start" -> "Starting $idOrName"
+            "stop" -> "Stopping $idOrName"
+            "restart" -> "Restarting $idOrName"
+            else -> error("Unknown action $action")
+        }
+        val key = "container:$idOrName"
+        if (!tryBegin(key, label)) return
         viewModelScope.launch {
+            var done = false
             try {
                 val result = when (action) {
                     "start" -> docker.startContainer(idOrName)
                     "stop" -> docker.stopContainer(idOrName)
-                    "restart" -> docker.restartContainer(idOrName)
-                    else -> error("Unknown action $action")
+                    else -> docker.restartContainer(idOrName)
                 }
                 _snackbar.value = if (result.ok) "$action: $idOrName done"
                 else "$action failed: ${result.stderr.trim()}"
-                refreshContainers()
+                done = result.ok
             } catch (e: Exception) {
                 _snackbar.value = "$action failed: ${e.message}"
+            } finally {
+                endAction(key)
             }
+            if (done) refreshContainers()
         }
     }
 
-    suspend fun containerLogs(idOrName: String): String =
-        try {
+    suspend fun containerLogs(idOrName: String): String {
+        val key = "logs:$idOrName"
+        if (!tryBegin(key, "Fetching logs for $idOrName")) {
+            return "Logs are already being fetched — please wait."
+        }
+        return try {
             docker.containerLogs(idOrName)
         } catch (e: Exception) {
             "Could not fetch logs: ${e.message}"
+        } finally {
+            endAction(key)
         }
+    }
 
-    fun deployImage(image: String, name: String, hostPort: Int?, containerPort: Int?) {
+    fun deployImage(
+        image: String,
+        name: String,
+        hostPort: Int?,
+        containerPort: Int?,
+        networkMode: DockerNetworkMode = DockerNetworkMode.BRIDGE,
+    ) {
+        if (mutatingBusy()) {
+            _snackbar.value =
+                "Another container action is still running — " +
+                    "actions are slow under emulation, please wait."
+            return
+        }
+        if (!tryBegin("deploy", "Deploying $image (pull + start)")) return
         viewModelScope.launch {
-            _snackbar.value = "Deploying $image… (first pull can be very slow under emulation)"
+            var done = false
             try {
-                val result = docker.deployImage(image, name, hostPort, containerPort)
+                val result = docker.deployImage(
+                    image, name, hostPort, containerPort, networkMode,
+                )
                 _snackbar.value = if (result.ok) "Deployed $name"
                 else "Deploy failed: ${result.stderr.trim()}"
-                refreshContainers()
+                done = result.ok
             } catch (e: Exception) {
                 _snackbar.value = "Deploy failed: ${e.message}"
+            } finally {
+                endAction("deploy")
             }
+            if (done) refreshContainers()
         }
     }
 
@@ -192,6 +281,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val forward = PortForward(hostPort, guestPort)
+        if (!tryBegin("port:add:$hostPort", "Adding forward $hostPort")) return
         viewModelScope.launch {
             try {
                 if (state.value.isRunning) {
@@ -208,6 +298,8 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     else "Saved. It will apply next time the VM starts."
             } catch (e: Exception) {
                 _snackbar.value = "Could not add forward: ${e.message}"
+            } finally {
+                endAction("port:add:$hostPort")
             }
         }
     }
@@ -217,6 +309,11 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             _snackbar.value = "Built-in forwards (SSH/web) cannot be removed while running."
             return
         }
+        if (!tryBegin(
+                "port:remove:${forward.hostPort}",
+                "Removing forward ${forward.hostPort}",
+            )
+        ) return
         viewModelScope.launch {
             try {
                 if (state.value.isRunning) qmp.removeHostForward(forward)
@@ -225,6 +322,8 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 _snackbar.value = "Could not remove forward: ${e.message}"
+            } finally {
+                endAction("port:remove:${forward.hostPort}")
             }
         }
     }

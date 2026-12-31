@@ -227,7 +227,16 @@ installs the fw_cfg key as `~docker/.ssh/authorized_keys`. Details:
 
 - **Performance**: TCG emulation on unrooted phones is slow; Docker image
   pulls and builds inside the guest will be painful. KVM devices are the
-  exception, not the rule.
+  exception, not the rule. Measured on the author's phone (2 vCPU,
+  2048 MB): `docker run --rm hello-world` 1m37s with pull, 50s cached.
+  The app treats container actions as slow: generous per-operation SSH
+  timeouts (ps/logs 90s, start/stop 180s, restart 240s, deploy/compose
+  600s), progress with elapsed time, and buttons disabled (plus a
+  ViewModel guard) so double taps cannot launch duplicate commands.
+  `-smp 4` is the default; `docs/MEASUREMENTS.md` has the baseline and
+  the `-smp 4` / `--network=host` comparison protocol. Deploy offers
+  bridge `-p 8080:80` (default) or `--network=host` (container must
+  itself listen on guest 8080).
 - **Battery/heat**: a running VM + WakeLock drains battery. The WakeLock
   is renewed for as long as the VM runs (so the guest does not freeze
   mid-session) and released on stop; stop the VM when you are done.
