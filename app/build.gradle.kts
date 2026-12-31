@@ -4,6 +4,29 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Versioning + signing for installable-over-the-top CI updates.
+//
+// Each GitHub runner generates a FRESH debug keystore, so consecutive
+// CI debug APKs used to have different signing certificates and
+// Android refused to update ("App not installed" — signature
+// mismatch), and versionCode never changed either. Fix:
+//  - versionCode comes from VERSION_CODE, else GITHUB_RUN_NUMBER,
+//    else 1 (local builds). versionName carries the run number.
+//  - If DOCKDROID_KEYSTORE_PATH points at a keystore (CI decodes the
+//    DOCKDROID_DEBUG_KEYSTORE_BASE64 secret to a temp file), the
+//    debug build is signed with that stable key. Passwords/alias
+//    come from env with the standard debug defaults. NEVER commit a
+//    keystore or real passwords; see README "Updating the APK".
+val ciRunNumber: String? =
+    System.getenv("GITHUB_RUN_NUMBER")?.takeIf { it.isNotBlank() }
+val appVersionCode: Int =
+    (System.getenv("VERSION_CODE") ?: ciRunNumber)
+        ?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+val appVersionName: String =
+    if (ciRunNumber != null) "0.1.0-ci.$ciRunNumber" else "0.1.0"
+val stableKeystorePath: String? =
+    System.getenv("DOCKDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "com.aashish.dockdroid"
     compileSdk = 35
@@ -12,15 +35,43 @@ android {
         applicationId = "com.aashish.dockdroid"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
         // QEMU is bundled only for 64-bit ARM. The guest is aarch64 too.
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
+    signingConfigs {
+        if (stableKeystorePath != null) {
+            create("stableDebug") {
+                val ks = file(stableKeystorePath)
+                require(ks.isFile) {
+                    "DOCKDROID_KEYSTORE_PATH=$stableKeystorePath does not exist"
+                }
+                storeFile = ks
+                storePassword =
+                    System.getenv("DOCKDROID_KEYSTORE_PASSWORD") ?: "android"
+                keyAlias =
+                    System.getenv("DOCKDROID_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword =
+                    System.getenv("DOCKDROID_KEY_PASSWORD")
+                        ?: System.getenv("DOCKDROID_KEYSTORE_PASSWORD")
+                        ?: "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            // Stable CI key when provided; otherwise AGP's ephemeral
+            // per-machine debug key (updates over a previous install
+            // will fail with a signature mismatch — see README).
+            if (stableKeystorePath != null) {
+                signingConfig = signingConfigs.getByName("stableDebug")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

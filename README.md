@@ -250,6 +250,62 @@ boot. The guest image contains **no SSH key**; a guest OpenRC service
 installs the fw_cfg key as `~docker/.ssh/authorized_keys`. Details:
 `docs/SSH.md`. Never commit a private key.
 
+## Updating the APK
+
+Android only installs an APK as an update if it is signed with the
+**same certificate** as the installed app and has a **higher
+versionCode**. GitHub runners are ephemeral: without setup, each CI
+run generates a fresh debug keystore, so consecutive CI APKs have
+different signatures and the phone says **"App not installed"**.
+versionCode is now the CI run number (`VERSION_CODE` /
+`GITHUB_RUN_NUMBER` in `app/build.gradle.kts`, versionName
+`0.1.0-ci.<run>`), but signing needs a one-time setup:
+
+1. Generate a debug keystore (once, keep the file safe — losing it
+   means another uninstall/reinstall cycle):
+
+   ```bash
+   keytool -genkeypair -v -keystore dockdroid-debug.keystore \
+     -alias androiddebugkey -keyalg RSA -keysize 2048 \
+     -validity 10000 -storepass android -keypass android \
+     -dname "CN=Android Debug,O=Android,C=US"
+   ```
+
+2. Base64-encode it (single line):
+
+   ```bash
+   base64 -w0 dockdroid-debug.keystore   # Linux
+   base64 -i dockdroid-debug.keystore    # macOS
+   ```
+
+3. GitHub repo → Settings → Secrets and variables → Actions →
+   New repository secret: name `DOCKDROID_DEBUG_KEYSTORE_BASE64`,
+   value = the base64 text. CI decodes it to a temp file and signs
+   the debug APK with it (`DOCKDROID_KEYSTORE_PATH`); if the secret
+   is missing, CI still builds but prints a warning that updates
+   won't install over a previous APK. Never commit the keystore
+   (git-ignored: `*.keystore`, `*.jks`).
+
+**One uninstall is unavoidable:** APKs installed before this setup
+were signed with an ephemeral CI key, so the first stable-signed
+APK cannot update over them. Uninstall DockDroid once, install the
+new APK, and every later CI APK updates in place. Uninstalling
+deletes app data: the guest image re-downloads on first run, the
+SSH key regenerates (passed via fw_cfg, nothing to redo), and
+containers/images inside the old guest are lost.
+
+Troubleshooting "App not installed":
+
+- **Signature mismatch** — APK signed with a different key than the
+  installed app (ephemeral CI key, or a regenerated keystore).
+  Uninstall first, then install.
+- **Downgrade** — installing an older CI artifact (lower run
+  number = lower versionCode) over a newer one. Use the latest
+  artifact, or uninstall first.
+- **Insufficient storage** — the APK is ~90 MB (QEMU in jniLibs)
+  and the guest needs the ~172 MB download plus a 10 GB disk image
+  with headroom. Free up space and retry.
+
 ## Using it
 
 1. Open DockDroid and check the setup checklist is green.
