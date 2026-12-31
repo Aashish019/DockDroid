@@ -163,6 +163,12 @@ create the `docker` user with your SSH public key → clean shutdown →
 compress. On first launch the app extracts it to `files/vm/alpine.qcow2`
 with a progress bar.
 
+Reference config, proven manually in Termux on a phone (2026-12-31):
+Alpine **3.25.1** QEMU VM, **2048 MB** RAM, **10 GB** disk, installed in
+**"sys" mode**, with Docker + `nginx:alpine` working. Build the guest
+image to that reference, but for **aarch64** — do not reuse an x86_64
+disk image.
+
 ### 3. SSH key
 
 Generate a dedicated keypair for the VM, bake the **public** key into the

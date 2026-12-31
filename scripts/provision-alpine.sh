@@ -48,7 +48,7 @@ apk add docker docker-cli-compose openssh sudo \
   cloud-utils-growpart e2fsprogs-extra findmnt
 
 # --- Grow root filesystem to fill the disk -----------------------------------
-# build-alpine-image.sh qemu-img-resizes the qcow2 (default 8G), but the
+# build-alpine-image.sh qemu-img-resizes the qcow2 (default 10G), but the
 # partition/filesystem inside still has the base image's size until grown.
 # Best-effort and guarded: exact layout depends on the base image.
 # Failures here are LOUD (stderr WARNING) but do not abort provisioning:

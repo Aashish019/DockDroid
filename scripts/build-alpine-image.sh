@@ -2,9 +2,13 @@
 # build-alpine-image.sh — build alpine-docker-aarch64.qcow2.xz, the guest
 # image the app extracts on first launch.
 #
-# STATUS: BEST-EFFORT / UNTESTED. The flow is the standard one, but it has
-# not been run end-to-end by the author. Expect to fix details (exact
-# Alpine image filename on the mirror, first-boot timing under emulation).
+# STATUS: BEST-EFFORT / UNTESTED as a script. Reference config proven
+# manually by the author in Termux on her phone (2026-12-31): Alpine
+# 3.25.1 QEMU VM, 2048 MB RAM, 10 GB disk, installed in "sys" mode,
+# Docker + nginx:alpine working. Build the guest to that reference —
+# but for aarch64. Do NOT reuse an x86_64 disk image: an x86_64 guest
+# would need full CPU emulation of a foreign arch and its binaries
+# cannot run in the aarch64 VM the app launches.
 #
 # Flow:
 #   1. Download Alpine's generic aarch64 cloud/virt image (qcow2).
@@ -25,7 +29,8 @@ set -euo pipefail
 # 2028-11-01) and the only branch whose community repo (where Docker
 # lives) is maintained.
 ALPINE_BRANCH="${ALPINE_BRANCH:-v3.25}"
-DISK_SIZE="${DISK_SIZE:-8G}"
+# 10G matches the proven Termux reference VM (Docker + nginx:alpine).
+DISK_SIZE="${DISK_SIZE:-10G}"
 WORK_DIR="${WORK_DIR:-$PWD/.alpine-build}"
 ASSETS_DIR="$PWD/app/src/main/assets"
 OUT_XZ="$ASSETS_DIR/alpine-docker-aarch64.qcow2.xz"
@@ -42,6 +47,18 @@ cd "$WORK_DIR"
 # listing and set ALPINE_IMAGE_URL to the real file. No checksum is
 # hard-coded: set ALPINE_IMAGE_SHA256 from the mirror's .sha256 file.
 : "${ALPINE_IMAGE_URL:?Set ALPINE_IMAGE_URL to the generic aarch64 qcow2 on the Alpine mirror}"
+case "$ALPINE_IMAGE_URL" in
+  *x86_64*|*x86*)
+    echo "ERROR: ALPINE_IMAGE_URL looks like an x86 image. The guest must" >&2
+    echo "be aarch64 — do not reuse an x86_64 disk." >&2
+    exit 1
+    ;;
+  *aarch64*) ;;
+  *)
+    echo "WARNING: ALPINE_IMAGE_URL does not mention aarch64 — verify" >&2
+    echo "it is the aarch64 image before continuing." >&2
+    ;;
+esac
 BASE_QCOW2="alpine-base.qcow2"
 if [ ! -f "$BASE_QCOW2" ]; then
   curl -fL "$ALPINE_IMAGE_URL" -o "$BASE_QCOW2"
