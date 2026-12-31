@@ -17,8 +17,8 @@
 # into everyone else's VM.
 #
 # Optional env:
-#   GUEST_DNS        resolver to pin in the guest (default: 1.1.1.1;
-#                    must match VmConfig.guestDns in the app)
+#   GUEST_DNS        resolver to pin in the guest (default: 10.0.2.3,
+#                    slirp DNS forwarder; must match VmConfig.guestDns)
 set -eu
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -27,7 +27,7 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-GUEST_DNS="${GUEST_DNS:-1.1.1.1}"
+GUEST_DNS="${GUEST_DNS:-10.0.2.3}"
 
 # --- Architecture guard ------------------------------------------------------
 # The guest MUST be aarch64 (the app runs qemu-system-aarch64). The ISO
@@ -43,9 +43,13 @@ fi
 echo "Guest architecture: $ARCH (ok)"
 
 # --- DNS -------------------------------------------------------------------
-# QEMU slirp's default DNS forwarding (10.0.2.3 -> host resolver) is
-# unreliable when the host is an Android app. The app pins dns=1.1.1.1 in
-# the netdev, and we also pin it in the guest: resolv.conf.head is
+# Guest DNS is QEMU slirp's forwarder 10.0.2.3 (-> host resolver).
+# Do NOT pin a public resolver: 1.1.1.1 timed out on the author's
+# phone (2026-12-31, nginx pull lookup on 1.1.1.1:53 i/o timeout),
+# while 10.0.2.3 worked in her Termux reference VM. The guest-v1
+# image baked in 1.1.1.1; the app heals it at runtime (GuestDns).
+# The app sets dns=10.0.2.3 in the netdev, and we also pin it in
+# the guest: resolv.conf.head is
 # prepended by Alpine's udhcpc script on every DHCP lease, so this
 # survives reboots; resolv.conf covers the current boot.
 printf 'nameserver %s\n' "$GUEST_DNS" > /etc/resolv.conf.head

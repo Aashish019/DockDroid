@@ -354,6 +354,31 @@ class QemuVmService : Service() {
             if (docker.isDockerReady()) {
                 VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
                 updateNotification("Alpine VM ready — Docker is up")
+                // Heal legacy guest DNS (1.1.1.1 pin baked into the
+                // guest-v1 image; timed out on the author's phone) to
+                // slirp 10.0.2.3, without blocking READY. Deploy also
+                // retries the heal if this has not succeeded. See
+                // GuestDns.
+                scope.launch {
+                    try {
+                        val healed = docker.healGuestDnsIfNeeded()
+                        appendLog(
+                            if (healed) {
+                                "Guest DNS healed: resolv.conf now " +
+                                    "nameserver ${GuestDns.SLIRP_DNS} " +
+                                    "(was ${GuestDns.LEGACY_PINNED_DNS})."
+                            } else {
+                                "Guest DNS ok (nameserver " +
+                                    "${GuestDns.SLIRP_DNS})."
+                            }
+                        )
+                    } catch (e: Exception) {
+                        appendLog(
+                            "Guest DNS heal failed (will retry on " +
+                                "deploy): ${e.message}"
+                        )
+                    }
+                }
                 return
             }
             if (!slowBootNoted && System.currentTimeMillis() > deadlineForNote) {

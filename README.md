@@ -69,8 +69,10 @@ Key design decisions:
   switches.
 - **Loopback-only forwards**: every hostfwd (built-in and dynamic) binds
   `127.0.0.1`, never all interfaces, so guest SSH/Docker ports are not
-  exposed to the LAN. Guest DNS is pinned to `1.1.1.1` via slirp's `dns=`
-  option (the default host-resolver forwarding is unreliable on Android),
+  exposed to the LAN. Guest DNS is slirp's forwarder `10.0.2.3`
+  (explicit `dns=10.0.2.3`; a public-resolver pin to `1.1.1.1` timed
+  out on the author's phone during an nginx pull, while `10.0.2.3`
+  worked — the app heals older guest images that baked in `1.1.1.1`),
   and virtio PCI devices use `romfile=` so QEMU does not look for an
   `efi-virtio.rom` data file we do not ship (PXE boot is not used; edk2
   boots from disk with its native virtio drivers).

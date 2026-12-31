@@ -56,8 +56,10 @@ class QmpAndQemuCommandTest {
         assertTrue(joined.contains("hostfwd=tcp:127.0.0.1:2222-:22"))
         assertTrue(joined.contains("hostfwd=tcp:127.0.0.1:8080-:8080"))
         assertFalse(joined.contains("hostfwd=tcp::"))
-        // Guest DNS pinned (slirp default forwarding is unreliable on Android).
-        assertTrue(joined.contains("dns=1.1.1.1"))
+        // Guest DNS is slirp's forwarder. A 1.1.1.1 pin timed out on
+        // the author's phone (nginx pull, 2026-12-31); 10.0.2.3 worked.
+        assertTrue(joined.contains("dns=10.0.2.3"))
+        assertFalse(joined.contains("1.1.1.1"))
         // romfile= disables the PXE option ROM we do not ship.
         assertTrue(joined.contains("-device virtio-net-pci,netdev=net0,romfile="))
         assertTrue(joined.contains("-device virtio-rng-pci,romfile="))

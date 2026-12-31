@@ -23,9 +23,11 @@ import java.io.File
  *   cost of NAT-only networking for the guest. Every hostfwd binds
  *   127.0.0.1 ONLY: an unqualified hostfwd listens on all interfaces, which
  *   would expose guest SSH/Docker ports to the whole LAN.
- * - Guest DNS is pinned via slirp's dns= option. The default (10.0.2.3,
- *   forwarded to the host resolver) is unreliable on Android, where the
- *   app process may have no usable /etc/resolv.conf to forward to.
+ * - Guest DNS is slirp's forwarder 10.0.2.3 (explicit dns= so DHCP
+ *   offers it). A public resolver pin (dns=1.1.1.1) was tried and
+ *   FAILED on the author's phone (2026-12-31: registry lookup on
+ *   1.1.1.1:53 i/o timeout during nginx deploy), while 10.0.2.3
+ *   worked in her manual Termux VM. See GuestDns.
  * - virtio PCI devices get romfile= (empty): without it QEMU looks for
  *   efi-virtio.rom in its data dir, which we do not ship, and fails to
  *   start. The option ROM is only needed for PXE network boot; we boot

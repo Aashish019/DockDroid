@@ -117,14 +117,14 @@ Boot the image once to provision it:
   qemu-system-aarch64 -machine virt -cpu cortex-a72 -smp 2 -m 2048 \\
     -bios /path/to/QEMU_EFI.fd \\
     -drive file=$WORK_DIR/alpine-docker-aarch64.qcow2,if=virtio,format=qcow2 \\
-    -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22 \\
+    -netdev user,id=net0,dns=10.0.2.3,hostfwd=tcp:127.0.0.1:2222-:22 \\
     -device virtio-net-pci,netdev=net0,romfile= -nographic
 
 Log in on the serial console as root (no password on the generic image),
 then inside the guest:
 
   setup-interfaces -a && rc-service networking start   # if needed
-  echo 'nameserver 1.1.1.1' > /etc/resolv.conf
+  echo 'nameserver 10.0.2.3' > /etc/resolv.conf
   apk add openssh
   mkdir -p /root/.ssh && chmod 700 /root/.ssh
   echo '$(cat "$SSH_PUBKEY_FILE")' > /root/.ssh/authorized_keys

@@ -9,6 +9,7 @@ import com.aashish.dockdroid.vm.AssetProvisioner
 import com.aashish.dockdroid.vm.BusyAction
 import com.aashish.dockdroid.vm.DockerController
 import com.aashish.dockdroid.vm.DockerNetworkMode
+import com.aashish.dockdroid.vm.GuestDns
 import com.aashish.dockdroid.vm.InFlightActions
 import com.aashish.dockdroid.vm.PortForward
 import com.aashish.dockdroid.vm.QemuVmService
@@ -259,7 +260,9 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     image, name, hostPort, containerPort, networkMode,
                 )
                 _snackbar.value = if (result.ok) "Deployed $name"
-                else "Deploy failed: ${result.stderr.trim()}"
+                else "Deploy failed: ${result.stderr.trim()}" +
+                    (GuestDns.deployErrorHint(result.stderr)
+                        ?.let { "\n$it" } ?: "")
                 done = result.ok
             } catch (e: Exception) {
                 _snackbar.value = "Deploy failed: ${e.message}"

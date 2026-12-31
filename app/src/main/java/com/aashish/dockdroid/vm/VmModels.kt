@@ -24,12 +24,17 @@ data class VmConfig(
     /** User inside the Alpine guest. Key auth only — see docs/SSH.md. */
     val sshUser: String = "docker",
     /**
-     * Resolver handed to the guest via slirp DHCP (dns= option). Pinned
-     * because slirp's default DNS forwarding to the host resolver is
-     * unreliable on Android. The guest image also writes this to
-     * /etc/resolv.conf.head as a fallback (scripts/provision-alpine.sh).
+     * Resolver handed to the guest via slirp DHCP (dns= option):
+     * slirp's built-in DNS forwarder, 10.0.2.3, which forwards to the
+     * host resolver. Explicit (rather than relying on the slirp
+     * default) so DHCP always offers it. Do NOT pin a public
+     * resolver here: dns=1.1.1.1 timed out on the author's phone
+     * (2026-12-31, nginx pull: lookup on 1.1.1.1:53 i/o timeout),
+     * while 10.0.2.3 worked in her Termux reference VM. The guest
+     * image writes the same to /etc/resolv.conf.head, and the app
+     * heals older images that baked in 1.1.1.1 — see GuestDns.
      */
-    val guestDns: String = "1.1.1.1",
+    val guestDns: String = GuestDns.SLIRP_DNS,
 ) {
     companion object {
         val DEFAULT = VmConfig()

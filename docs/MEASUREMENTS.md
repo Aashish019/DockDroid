@@ -29,7 +29,7 @@ time qemu-system-aarch64 \
   -smp 2 -m 2048 \
   -bios "$EFI" \
   -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
-  -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
+  -netdev user,id=net0,dns=10.0.2.3,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
   -device virtio-net-pci,netdev=net0,romfile= \
   -device virtio-rng-pci,romfile= \
   -nographic
@@ -199,7 +199,7 @@ time qemu-system-aarch64 \
   -smp 4 -m 2048 \
   -bios "$EFI" \
   -drive file="$DISK",if=virtio,format=qcow2,cache=writeback \
-  -netdev user,id=net0,dns=1.1.1.1,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
+  -netdev user,id=net0,dns=10.0.2.3,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080 \
   -device virtio-net-pci,netdev=net0,romfile= \
   -device virtio-rng-pci,romfile= \
   -nographic

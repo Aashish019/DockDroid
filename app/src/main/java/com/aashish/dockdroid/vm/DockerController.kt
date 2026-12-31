@@ -153,6 +153,31 @@ class DockerController(
         return session
     }
 
+    /**
+     * Heal legacy guest DNS (1.1.1.1 pin in guest-v1 image) to slirp
+     * 10.0.2.3, idempotently, at most once per boot. Returns true if
+     * files were rewritten. Does not consume the first-command
+     * allowance. Throws on SSH failure — callers log and continue
+     * (deploy retries the heal if it has not succeeded this boot).
+     * See GuestDns for the phone evidence.
+     */
+    suspend fun healGuestDnsIfNeeded(): Boolean {
+        if (dnsHealDone.get()) return false
+        val result = exec(
+            GuestDns.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest DNS check/heal",
+            firstCommandAllowance = false,
+        )
+        if (!result.ok) {
+            throw SshException(
+                "guest DNS heal failed: ${result.stderr.trim()}"
+            )
+        }
+        dnsHealDone.set(true)
+        return GuestDns.wasHealed(result.stdout)
+    }
+
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(): Boolean = try {
         exec(
@@ -221,14 +246,23 @@ class DockerController(
         hostPort: Int? = null,
         containerPort: Int? = null,
         networkMode: DockerNetworkMode = DockerNetworkMode.BRIDGE,
-    ): SshResult =
-        exec(
+    ): SshResult {
+        // Pulls need working DNS. The service heals on READY; if that
+        // has not succeeded this boot, try again here (best-effort —
+        // a heal failure must not mask the real deploy error).
+        try {
+            healGuestDnsIfNeeded()
+        } catch (e: Exception) {
+            Log.w("DockDroid", "guest DNS heal before deploy failed: ${e.message}")
+        }
+        return exec(
             buildDeployCommand(image, containerName, hostPort, containerPort, networkMode),
             // First pull + run of even hello-world took 97s on the
             // author's phone; bigger images need several minutes.
             timeoutMs = DockerTimeouts.DEPLOY_MS,
             operation = "deploy $image (pull + start)",
         )
+    }
 
     suspend fun composeUp(projectDir: String = "/home/${config.sshUser}/compose"): SshResult =
         exec(
@@ -255,8 +289,18 @@ class DockerController(
          */
         private val firstCommandTracker = FirstCommandTracker()
 
+        /**
+         * Guest DNS heal (GuestDns) runs at most once per boot,
+         * shared across controller instances like the tracker above.
+         * Reset with the first-command allowance on VM start/stop.
+         */
+        private val dnsHealDone = java.util.concurrent.atomic.AtomicBoolean(false)
+
         /** New boot / VM stopped: next user command is "first" again. */
-        fun resetFirstCommandAllowance() = firstCommandTracker.reset()
+        fun resetFirstCommandAllowance() {
+            firstCommandTracker.reset()
+            dnsHealDone.set(false)
+        }
 
         /**
          * Build the `docker run -d` deploy command. Pure, unit-tested.
