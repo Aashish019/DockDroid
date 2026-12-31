@@ -8,6 +8,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # versionCode = CI run number, so every artifact is a newer
+      # version than the last and Android accepts it as an update.
+      VERSION_CODE: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -17,12 +21,18 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # GitHub's ubuntu runners already ship the Android SDK, so we only
+      # accept licenses and make sure the platform/build-tools we need are
+      # installed. (android-actions/setup-android was failing here.)
       - name: Accept Android SDK licenses and install packages
         run: |
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-35" "build-tools;35.0.0"
 
+      # No gradle-wrapper.jar is committed yet, so CI installs Gradle
+      # directly. Once the wrapper jar is uploaded, this step can be
+      # dropped in favour of ./gradlew.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -31,6 +41,17 @@ jobs:
       - name: Unit tests
         run: gradle :app:testDebugUnitTest --stacktrace
 
+      # Fetch QEMU (Termux build) into jniLibs + bundled edk2 firmware
+      # into assets, so the APK artifact actually contains QEMU and can
+      # boot on a phone. The script is python3 stdlib only; it needs
+      # readelf (binutils), dpkg-deb and tar, and network access to
+      # packages.termux.dev. It verifies every .deb SHA-256 against
+      # the apt index, the ELF dependency closure, and the firmware
+      # SHA-256 pin, and fails loudly on any mismatch.
+      # NOTE: the APK grows by ~71 MB (legacy jniLibs packaging stores
+      # .so uncompressed) + ~1.6 MB compressed firmware.
+      # The guest image is NOT in the APK: it downloads on first run
+      # (DownloadConfig, SHA-256 verified).
       - name: Cache Termux QEMU downloads
         uses: actions/cache@v4
         with:
@@ -42,9 +63,34 @@ jobs:
           command -v readelf >/dev/null || sudo apt-get update -qq && sudo apt-get install -y -qq binutils
           python3 scripts/fetch-termux-qemu.py
 
+      # Stable debug signing: each runner otherwise generates a fresh
+      # debug keystore, consecutive APKs have different certificates,
+      # and Android refuses the update ("App not installed").
+      # One-time setup (README "Updating the APK"): generate a debug
+      # keystore, base64 it, store as Actions secret
+      # DOCKDROID_DEBUG_KEYSTORE_BASE64. Without the secret the build
+      # still works, but updates won't install over a previous APK.
+      - name: Restore stable debug keystore
+        env:
+          DOCKDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.DOCKDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DOCKDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DOCKDROID_DEBUG_KEYSTORE_BASE64" | base64 -d \
+              > "$RUNNER_TEMP/dockdroid-debug.keystore"
+            echo "DOCKDROID_KEYSTORE_PATH=$RUNNER_TEMP/dockdroid-debug.keystore" >> "$GITHUB_ENV"
+            echo "Signing debug APK with the stable CI keystore."
+          else
+            echo "::warning::DOCKDROID_DEBUG_KEYSTORE_BASE64 secret not set — this APK is signed with an ephemeral runner key and will NOT install as an update over a previous DockDroid APK (signature mismatch). See README 'Updating the APK'."
+          fi
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace
 
+      # A public CI artifact with QEMU inside distributes GPL
+      # binaries, so the licence notice must be in the APK too.
+      # Fail the build if QEMU, key deps, firmware or notices are
+      # missing — an APK without them cannot boot and must not ship
+      # as if it could.
       - name: Verify APK contains QEMU, firmware and licence notice
         run: |
           APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
