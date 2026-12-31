@@ -12,15 +12,14 @@ with Docker Engine and Docker Compose pre-installed inside the guest. The
 app gives you a dashboard, a container manager, dynamic port forwarding,
 and a log view — no root required.
 
-> **Honest status: early MVP skeleton, not a finished product.**
-> The Android app code (foreground service, QMP client, SSH/Docker bridge,
-> Compose UI, first-run provisioning) is written and structured to compile,
-> and it compiles with unit tests passing (verified 2026-12-31), but it
-> has **not yet been device-tested** by the author, and
-> the two big runtime pieces — QEMU binaries built for Android and the
-> Alpine+Docker disk image — are **not in this repo** and must be built/
-> supplied separately (see below). An APK built without them installs fine
-> and shows a clear "setup incomplete" checklist instead of pretending.
+> **Status: working on a real phone (2026-12-31).** The CI APK contains
+> QEMU (Termux build, fetched at build time) and bundled edk2 firmware;
+> the Alpine+Docker guest image downloads on first run (SHA-256 pinned).
+> Verified end-to-end on an unrooted phone: VM boots (TCG, ~5 minutes),
+> Docker responds, `nginx:alpine` pulls and runs with `-p 8080:80`, and
+> the nginx welcome page serves at `http://localhost:8080`. Still early:
+> boot and container actions are slow under emulation, and guest DNS
+> needs the app's DNS proxy (see docs/MEASUREMENTS.md).
 
 ## Why a VM at all?
 
