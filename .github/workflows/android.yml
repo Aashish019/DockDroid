@@ -31,8 +31,41 @@ jobs:
       - name: Unit tests
         run: gradle :app:testDebugUnitTest --stacktrace
 
+      - name: Cache Termux QEMU downloads
+        uses: actions/cache@v4
+        with:
+          path: .qemu-termux-build/debs
+          key: termux-qemu-${{ hashFiles('scripts/fetch-termux-qemu.py') }}
+
+      - name: Fetch QEMU + firmware (Termux)
+        run: |
+          command -v readelf >/dev/null || sudo apt-get update -qq && sudo apt-get install -y -qq binutils
+          python3 scripts/fetch-termux-qemu.py
+
       - name: Build debug APK
         run: gradle :app:assembleDebug --stacktrace
+
+      - name: Verify APK contains QEMU, firmware and licence notice
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+          LISTING=$(unzip -l "$APK")
+          echo "$LISTING" | grep -E "libqemu|QEMU_EFI|licences" || true
+          for entry in \
+            "lib/arm64-v8a/libqemu-system-aarch64.so" \
+            "lib/arm64-v8a/libqemu-img.so" \
+            "lib/arm64-v8a/libglib-2.0.so" \
+            "lib/arm64-v8a/libpixman-1.so" \
+            "lib/arm64-v8a/libslirp.so" \
+            "assets/firmware/QEMU_EFI.fd" \
+            "assets/licences/QEMU-LICENCE.txt" \
+            "assets/licences/edk2-licenses.txt"; do
+            if ! echo "$LISTING" | grep -qF "$entry"; then
+              echo "::error::APK is missing $entry"
+              exit 1
+            fi
+            echo "ok: $entry"
+          done
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
