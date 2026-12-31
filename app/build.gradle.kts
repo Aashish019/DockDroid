@@ -22,8 +22,16 @@ val ciRunNumber: String? =
 val appVersionCode: Int =
     (System.getenv("VERSION_CODE") ?: ciRunNumber)
         ?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+// v1.0.0 = phone-verified state at 1dcb459 (nginx deploy, DNS
+// proxy, status light). This tree is v2.0.0 (in-app compose deploy
+// + snapshot/speed round). Release workflow passes VERSION_NAME
+// (input version minus leading 'v') so release APKs carry the
+// exact release version; plain CI artifacts keep the ci suffix.
+val baseVersionName = "2.0.0"
 val appVersionName: String =
-    if (ciRunNumber != null) "0.1.0-ci.$ciRunNumber" else "0.1.0"
+    System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() }
+        ?: if (ciRunNumber != null) "$baseVersionName-ci.$ciRunNumber"
+        else baseVersionName
 val stableKeystorePath: String? =
     System.getenv("DOCKDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 
