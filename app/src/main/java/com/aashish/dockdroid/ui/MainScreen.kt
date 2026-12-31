@@ -169,22 +169,47 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                         } else "",
                     state.setup.diskImagePresent,
                 )
-                CheckRow("Bundled image asset (.qcow2.xz)", state.setup.bundledImageAssetPresent)
-                CheckRow("SSH private key (files/ssh/id_ed25519)", state.setup.sshKeyPresent)
+                CheckRow(
+                    "Guest image download configured (URL + SHA-256 pinned)",
+                    state.setup.imageDownloadConfigured,
+                )
+                CheckRow("SSH key (generated in app, passed via fw_cfg)", state.setup.sshKeyPresent)
                 CheckRow("UEFI firmware (files/vm/QEMU_EFI.fd)", state.setup.firmwarePresent)
+                CheckRow(
+                    "Firmware download configured (URL + SHA-256 pinned)",
+                    state.setup.firmwareDownloadConfigured,
+                )
 
                 state.provisionProgress?.let { progress ->
                     Spacer(Modifier.height(4.dp))
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                    Text("Extracting disk image… ${(progress * 100).toInt()}%")
+                    Text("Downloading / extracting… ${(progress * 100).toInt()}%")
                 }
-                if (!state.setup.diskImagePresent && state.setup.bundledImageAssetPresent) {
-                    Button(onClick = vm::provisionImage) { Text("Extract disk image") }
+                if (state.setup.canProvision &&
+                    state.status != VmStatus.PROVISIONING
+                ) {
+                    Button(onClick = vm::provisionImage) {
+                        Text("Download guest image + firmware")
+                    }
+                }
+                if (!state.setup.sshKeyPresent) {
+                    OutlinedButton(onClick = vm::generateSshKey) {
+                        Text("Generate SSH key")
+                    }
                 }
                 if (!state.setup.canStart) {
                     Text(
-                        "QEMU binaries and the Alpine image are not in this repo. " +
-                            "Build/supply them first — see README and scripts/.",
+                        when {
+                            !state.setup.imageDownloadConfigured &&
+                                !state.setup.bundledImageAssetPresent ->
+                                "Guest image download is not configured yet " +
+                                    "(no release URL/SHA-256 pinned). " +
+                                    "See README and DownloadConfig."
+                            else ->
+                                "QEMU ships in jniLibs; the guest image and " +
+                                    "firmware download on first run " +
+                                    "(SHA-256 verified, resumable)."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -266,7 +291,7 @@ private fun DeployDialog(
     onDeploy: (image: String, name: String, hostPort: Int?, containerPort: Int?) -> Unit,
 ) {
     var image by remember { mutableStateOf("nginx:alpine") }
-    var name by remember { mutableStateOf("web") }
+    var name by remember { mutableStateOf("nginx") }
     var hostPort by remember { mutableStateOf("8080") }
     var containerPort by remember { mutableStateOf("80") }
 
@@ -280,8 +305,9 @@ private fun DeployDialog(
                 OutlinedTextField(hostPort, { hostPort = it }, label = { Text("Guest port (optional)") })
                 OutlinedTextField(containerPort, { containerPort = it }, label = { Text("Container port") })
                 Text(
-                    "The guest port is published inside the VM. Forward it in the " +
-                        "Ports tab to open it from the phone browser.",
+                    "Equivalent to: docker run -d --name nginx -p 8080:80 nginx:alpine. " +
+                        "Phone port 8080 is forwarded to guest 8080, so open " +
+                        "http://127.0.0.1:8080 in the phone browser.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }

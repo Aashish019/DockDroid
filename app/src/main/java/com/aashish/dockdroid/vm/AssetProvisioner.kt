@@ -1,23 +1,35 @@
 package com.aashish.dockdroid.vm
 
 import android.content.Context
+import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.tukaani.xz.XZInputStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 
 /**
- * First-run provisioning: extracts the bundled, compressed Alpine+Docker
- * disk image (assets/alpine-docker-aarch64.qcow2.xz) into filesDir/vm/.
+ * First-run provisioning of the guest disk image and UEFI firmware.
  *
- * The image is NOT in this repo (hundreds of MB, built separately — see
- * scripts/build-alpine-image.sh). When the asset is absent the app must say
- * so clearly instead of pretending; that is what [SetupCheck] is for.
+ * Neither is bundled in the APK. The normal path is a first-run
+ * download (see [AssetDownloader] / [DownloadConfig]): HTTPS, resume,
+ * SHA-256 verification, free-space check, atomic install. A bundled
+ * assets/alpine-docker-aarch64.qcow2.xz is still supported for
+ * development builds. QEMU itself is never downloaded — it ships in
+ * jniLibs (see README).
+ *
+ * When nothing is configured the app says so clearly instead of
+ * pretending; that is what [SetupCheck] is for.
  */
-class AssetProvisioner(private val context: Context, private val paths: VmPaths) {
+class AssetProvisioner(
+    private val context: Context,
+    private val paths: VmPaths,
+    private val downloader: AssetDownloader = AssetDownloader(),
+) {
 
     fun checkSetup(): SetupCheck {
         val assetPresent = try {
@@ -34,66 +46,149 @@ class AssetProvisioner(private val context: Context, private val paths: VmPaths)
             bundledImageAssetPresent = assetPresent,
             sshKeyPresent = paths.sshPrivateKey.exists(),
             firmwarePresent = paths.firmware.exists() && paths.firmware.length() > 0,
+            imageDownloadConfigured = DownloadConfig.diskImage.isConfigured,
+            firmwareDownloadConfigured = DownloadConfig.firmware.isConfigured,
         )
     }
 
     /**
-     * Extract the bundled image if needed. [onProgress] receives 0f..1f
-     * based on compressed bytes consumed. Writes to a temp file first so a
-     * killed extraction never leaves a half-written qcow2 that QEMU would
-     * then try to boot.
+     * Make the disk image ready: already-present wins, then a bundled
+     * asset (dev builds), then the pinned first-run download.
+     * [onProgress] receives 0f..1f across download + extraction.
+     * [onStage] receives a short human-readable stage label.
      */
-    suspend fun provisionDiskImage(onProgress: (Float) -> Unit): Result<File> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                if (paths.diskImage.exists() && paths.diskImage.length() > 0) {
-                    onProgress(1f)
-                    return@runCatching paths.diskImage
-                }
-                val totalBytes = try {
-                    context.assets.openFd(ASSET_NAME).use { it.length }
-                } catch (e: Exception) {
-                    throw IllegalStateException(
-                        "Bundled VM image asset '$ASSET_NAME' not found. " +
-                            "Build it with scripts/build-alpine-image.sh and place it in " +
-                            "app/src/main/assets/ before building the APK."
-                    )
-                }
-
-                val tmp = File(paths.vmDir, "alpine.qcow2.tmp")
-                tmp.delete() // leftovers from a previously killed extraction
-                var consumed = 0L
-                try {
-                context.assets.open(ASSET_NAME).use { raw ->
-                    val counting = CountingInputStream(BufferedInputStream(raw)) { n ->
-                        consumed += n
-                        if (totalBytes > 0) {
-                            onProgress((consumed.toFloat() / totalBytes).coerceIn(0f, 1f))
-                        }
-                    }
-                    XZInputStream(counting).use { xz ->
-                        BufferedOutputStream(FileOutputStream(tmp)).use { out ->
-                            xz.copyTo(out, bufferSize = 64 * 1024)
-                        }
-                    }
-                }
-                check(tmp.length() > 0) { "Extracted disk image is empty" }
-                if (!tmp.renameTo(paths.diskImage)) {
-                    tmp.copyTo(paths.diskImage, overwrite = true)
-                    tmp.delete()
-                }
-                } catch (e: Exception) {
-                    // Never leave a partial image behind to confuse setup.
-                    tmp.delete()
-                    throw e
-                }
+    suspend fun provisionDiskImage(
+        onProgress: (Float) -> Unit,
+        onStage: (String) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (paths.diskImage.exists() && paths.diskImage.length() > 0) {
                 onProgress(1f)
-                paths.diskImage
+                return@runCatching paths.diskImage
             }
+            val bundledBytes = try {
+                context.assets.openFd(ASSET_NAME).use { it.length }
+            } catch (e: Exception) {
+                -1L
+            }
+            if (bundledBytes >= 0) {
+                onStage("Extracting bundled disk image…")
+                checkExtractionSpace()
+                context.assets.open(ASSET_NAME).use { raw ->
+                    extractXz(raw, bundledBytes, onProgress)
+                }
+            } else if (DownloadConfig.diskImage.isConfigured) {
+                val xzFile = File(paths.vmDir, DownloadConfig.diskImage.fileName)
+                onStage("Downloading disk image…")
+                downloader.download(DownloadConfig.diskImage, xzFile) { done, total ->
+                    // Download is the first half of the progress bar,
+                    // extraction the second half.
+                    if (total != null && total > 0) {
+                        onProgress(0.5f * (done.toFloat() / total).coerceIn(0f, 1f))
+                    }
+                }.getOrThrow()
+                onStage("Extracting disk image…")
+                try {
+                    FileInputStream(xzFile).use { raw ->
+                        extractXz(raw, xzFile.length()) { p ->
+                            onProgress(0.5f + 0.5f * p)
+                        }
+                    }
+                } finally {
+                    // Reclaim the compressed copy; re-provisioning can
+                    // re-download (resumable, hash-verified) if needed.
+                    xzFile.delete()
+                }
+            } else {
+                throw IllegalStateException(
+                    "No guest image available: no bundled asset '$ASSET_NAME' " +
+                        "and the first-run download is not configured yet " +
+                        "(DownloadConfig has no pinned URL/SHA-256). " +
+                        "See README 'Supplying QEMU + the Alpine image'."
+                )
+            }
+            onProgress(1f)
+            paths.diskImage
         }
+    }
+
+    /** Download the UEFI firmware if missing (hash-verified, resumable). */
+    suspend fun provisionFirmware(
+        onProgress: (Float) -> Unit = {},
+        onStage: (String) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (paths.firmware.exists() && paths.firmware.length() > 0) {
+                onProgress(1f)
+                return@runCatching paths.firmware
+            }
+            if (!DownloadConfig.firmware.isConfigured) {
+                throw IllegalStateException(
+                    "UEFI firmware (QEMU_EFI.fd) is missing and its download " +
+                        "is not configured yet (DownloadConfig). The aarch64 " +
+                        "virt machine cannot boot a disk without firmware."
+                )
+            }
+            onStage("Downloading UEFI firmware…")
+            downloader.download(DownloadConfig.firmware, paths.firmware) { done, total ->
+                if (total != null && total > 0) {
+                    onProgress((done.toFloat() / total).coerceIn(0f, 1f))
+                }
+            }.getOrThrow()
+            onProgress(1f)
+            paths.firmware
+        }
+    }
+
+    /**
+     * Extract an .qcow2.xz stream to the disk image path. Writes to a
+     * temp file first so a killed extraction never leaves a half-written
+     * qcow2 that QEMU would then try to boot.
+     */
+    private fun extractXz(
+        raw: InputStream,
+        totalCompressedBytes: Long,
+        onProgress: (Float) -> Unit,
+    ) {
+        val tmp = File(paths.vmDir, "alpine.qcow2.tmp")
+        tmp.delete() // leftovers from a previously killed extraction
+        var consumed = 0L
+        try {
+            val counting = CountingInputStream(BufferedInputStream(raw)) { n ->
+                consumed += n
+                if (totalCompressedBytes > 0) {
+                    onProgress((consumed.toFloat() / totalCompressedBytes).coerceIn(0f, 1f))
+                }
+            }
+            XZInputStream(counting).use { xz ->
+                BufferedOutputStream(FileOutputStream(tmp)).use { out ->
+                    xz.copyTo(out, bufferSize = 64 * 1024)
+                }
+            }
+            check(tmp.length() > 0) { "Extracted disk image is empty" }
+            AssetDownloader.installAtomically(tmp, paths.diskImage)
+        } catch (e: Exception) {
+            // Never leave a partial image behind to confuse setup.
+            tmp.delete()
+            throw e
+        }
+    }
+
+    private fun checkExtractionSpace() {
+        val required = DownloadConfig.diskImage.extractedBytes +
+            AssetDownloader.HEADROOM_BYTES
+        val available = StatFs(paths.vmDir.absolutePath).availableBytes
+        if (available < required) {
+            throw IllegalStateException(
+                "Not enough free space to extract the disk image: need " +
+                    "${required / (1024 * 1024)} MB free, only " +
+                    "${available / (1024 * 1024)} MB available."
+            )
+        }
+    }
 
     private class CountingInputStream(
-        private val delegate: java.io.InputStream,
+        private val delegate: InputStream,
         private val onRead: (Int) -> Unit,
     ) : java.io.FilterInputStream(delegate) {
         override fun read(): Int = super.read().also { if (it >= 0) onRead(1) }

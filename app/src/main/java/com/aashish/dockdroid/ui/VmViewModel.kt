@@ -10,6 +10,7 @@ import com.aashish.dockdroid.vm.DockerController
 import com.aashish.dockdroid.vm.PortForward
 import com.aashish.dockdroid.vm.QemuVmService
 import com.aashish.dockdroid.vm.QmpClient
+import com.aashish.dockdroid.vm.SshKeyManager
 import com.aashish.dockdroid.vm.VmPaths
 import com.aashish.dockdroid.vm.VmRepository
 import com.aashish.dockdroid.vm.VmStatus
@@ -17,7 +18,9 @@ import com.aashish.dockdroid.vm.VmUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class VmViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -54,25 +57,57 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * First-run setup: generate the SSH keypair in-app, download the
+     * firmware and guest image (resumable, SHA-256 verified — see
+     * AssetDownloader), extract the image. Each step is a no-op when
+     * already done, so this is safe to tap again after an interruption.
+     */
     fun provisionImage() {
         viewModelScope.launch {
             VmRepository.update {
                 it.copy(status = VmStatus.PROVISIONING, provisionProgress = 0f)
             }
-            val result = provisioner.provisionDiskImage { progress ->
-                VmRepository.update { it.copy(provisionProgress = progress) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) { SshKeyManager(paths).ensureKeyPair() }
+                provisioner.provisionFirmware(
+                    onStage = { stage ->
+                        VmRepository.setStatus(VmStatus.PROVISIONING, stage)
+                    },
+                ).getOrThrow()
+                provisioner.provisionDiskImage(
+                    onProgress = { progress ->
+                        VmRepository.update { it.copy(provisionProgress = progress) }
+                    },
+                    onStage = { stage ->
+                        VmRepository.setStatus(VmStatus.PROVISIONING, stage)
+                    },
+                ).getOrThrow()
             }
             VmRepository.update { it.copy(provisionProgress = null) }
             result.fold(
                 onSuccess = {
-                    _snackbar.value = "Disk image ready."
+                    _snackbar.value = "Setup ready."
                     refreshSetup()
-                    VmRepository.setStatus(VmStatus.STOPPED, "Image provisioned. VM is stopped.")
+                    VmRepository.setStatus(VmStatus.STOPPED, "Setup complete. VM is stopped.")
                 },
                 onFailure = { e ->
+                    refreshSetup()
                     VmRepository.setStatus(VmStatus.ERROR, e.message ?: "Provisioning failed")
                 },
             )
+        }
+    }
+
+    fun generateSshKey() {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { SshKeyManager(paths).ensureKeyPair() }
+                _snackbar.value = "SSH key generated in app."
+                refreshSetup()
+            } catch (e: Exception) {
+                _snackbar.value = "Could not generate SSH key: ${e.message}"
+            }
         }
     }
 

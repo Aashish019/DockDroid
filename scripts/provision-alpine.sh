@@ -4,9 +4,14 @@
 # stock Alpine aarch64 install into the Docker-ready image.
 # STATUS: best-effort, untested end-to-end. Idempotent where practical.
 #
+# The shipped image contains NO SSH key. The app generates its keypair
+# on the phone and passes the public key via QEMU fw_cfg
+# (opt/dockdroid/ssh_pubkey) on every boot; this script installs an
+# OpenRC service that reads it and writes ~docker/.ssh/authorized_keys.
+# A baked-in key would let anyone who downloads the public image log
+# into everyone else's VM.
+#
 # Optional env:
-#   SSH_PUBKEY_FILE  public key to install for user "docker"
-#                    (default: /tmp/alpine_vm_key.pub if present)
 #   GUEST_DNS        resolver to pin in the guest (default: 1.1.1.1;
 #                    must match VmConfig.guestDns in the app)
 set -eu
@@ -18,7 +23,19 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 GUEST_DNS="${GUEST_DNS:-1.1.1.1}"
-SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-/tmp/alpine_vm_key.pub}"
+
+# --- Architecture guard ------------------------------------------------------
+# The guest MUST be aarch64 (the app runs qemu-system-aarch64). The ISO
+# seen in the author's folder was x86_64 — never reuse an x86_64 disk:
+# its binaries cannot run in the aarch64 VM. Fail loudly here rather
+# than shipping a wrong-arch image.
+ARCH="$(uname -m)"
+if [ "$ARCH" != "aarch64" ]; then
+  echo "ERROR: guest architecture is '$ARCH', expected 'aarch64'." >&2
+  echo "ERROR: do not reuse an x86_64 disk/ISO for DockDroid." >&2
+  exit 1
+fi
+echo "Guest architecture: $ARCH (ok)"
 
 # --- DNS -------------------------------------------------------------------
 # QEMU slirp's default DNS forwarding (10.0.2.3 -> host resolver) is
@@ -113,17 +130,79 @@ mkdir -p /etc/sudoers.d
 echo 'docker ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/docker
 chmod 440 /etc/sudoers.d/docker
 
-# Install the app's public key if supplied.
-if [ -f "$SSH_PUBKEY_FILE" ]; then
-  mkdir -p /home/docker/.ssh
-  cp "$SSH_PUBKEY_FILE" /home/docker/.ssh/authorized_keys
-  chown -R docker:docker /home/docker/.ssh
-  chmod 700 /home/docker/.ssh
-  chmod 600 /home/docker/.ssh/authorized_keys
-  echo "Installed SSH public key for user docker from $SSH_PUBKEY_FILE"
-else
-  echo "WARNING: no public key at $SSH_PUBKEY_FILE — the app will not be" >&2
-  echo "able to SSH in until authorized_keys is installed for docker." >&2
+# --- SSH key via fw_cfg (no key baked into the image) -------------------------
+# The app passes its public key on every boot:
+#   -fw_cfg name=opt/dockdroid/ssh_pubkey,string=ssh-ed25519\ AAAA...\ dockdroid
+# The guest kernel exposes it at
+#   /sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey/raw
+# This service runs every boot (idempotent): it installs the current
+# app key as ~docker/.ssh/authorized_keys, replacing any previous one
+# (so reinstalling the app / rotating the key just works), and removes
+# authorized_keys entirely when no key is passed — a stale key must
+# not keep working after the app identity changes.
+mkdir -p /usr/local/sbin
+cat > /usr/local/sbin/dockdroid-install-ssh-key <<'EOS'
+#!/bin/sh
+# Install the app SSH public key passed via QEMU fw_cfg. See
+# scripts/provision-alpine.sh in the DockDroid repo.
+set -u
+FW_CFG_DIR=/sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey
+KEY=""
+for candidate in "$FW_CFG_DIR/raw" "$FW_CFG_DIR" \
+    /sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey/raw; do
+  if [ -f "$candidate" ]; then
+    KEY="$(tr -d '\000' < "$candidate" | head -n 1)"
+    [ -n "$KEY" ] && break
+  fi
+done
+SSH_DIR=/home/docker/.ssh
+mkdir -p "$SSH_DIR"
+chown docker:docker "$SSH_DIR"
+chmod 700 "$SSH_DIR"
+case "$KEY" in
+  ssh-ed25519\ *)
+    printf '%s\n' "$KEY" > "$SSH_DIR/authorized_keys"
+    chown docker:docker "$SSH_DIR/authorized_keys"
+    chmod 600 "$SSH_DIR/authorized_keys"
+    echo "dockdroid-ssh-key: installed app public key from fw_cfg"
+    ;;
+  "")
+    rm -f "$SSH_DIR/authorized_keys"
+    echo "dockdroid-ssh-key: WARNING no fw_cfg key" \
+      "(opt/dockdroid/ssh_pubkey) — SSH login disabled" >&2
+    ;;
+  *)
+    rm -f "$SSH_DIR/authorized_keys"
+    echo "dockdroid-ssh-key: WARNING fw_cfg value is not an" \
+      "ssh-ed25519 key — SSH login disabled" >&2
+    ;;
+esac
+EOS
+chmod 755 /usr/local/sbin/dockdroid-install-ssh-key
+
+cat > /etc/init.d/dockdroid-ssh-key <<'EOS'
+#!/sbin/openrc-run
+description="Install DockDroid app SSH key from QEMU fw_cfg"
+depend() {
+    before sshd
+}
+start() {
+    ebegin "Installing DockDroid SSH key from fw_cfg"
+    /usr/local/sbin/dockdroid-install-ssh-key
+    eend $?
+}
+EOS
+chmod 755 /etc/init.d/dockdroid-ssh-key
+rc-update add dockdroid-ssh-key boot
+
+# Belt and braces: the shipped image must contain no authorized_keys
+# at all (build-time root key included). The fw_cfg service creates
+# docker's on every boot; root login is disabled below.
+rm -f /home/docker/.ssh/authorized_keys /root/.ssh/authorized_keys
+if [ -e /home/docker/.ssh/authorized_keys ] || [ -e /root/.ssh/authorized_keys ]; then
+  echo "ERROR: authorized_keys still present — refusing to ship a key" >&2
+  echo "ERROR: baked into the public image." >&2
+  exit 1
 fi
 
 # --- Services ------------------------------------------------------------------

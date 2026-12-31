@@ -108,7 +108,8 @@ class QemuVmService : Service() {
                 buildString {
                     append("Setup incomplete: ")
                     if (!setup.qemuBinaryPresent) append("QEMU binary missing from nativeLibraryDir. ")
-                    if (!setup.diskImagePresent) append("Alpine disk image not provisioned yet. ")
+                    if (!setup.diskImagePresent) append("Alpine disk image not downloaded/provisioned yet. ")
+                    if (!setup.firmwarePresent) append("UEFI firmware (QEMU_EFI.fd) missing. ")
                     append("See README 'Supplying QEMU + the Alpine image'.")
                 }
             )
@@ -127,11 +128,21 @@ class QemuVmService : Service() {
                 paths.pidFile.delete()
 
                 val kvm = QemuCommand.isKvmUsable()
+                // The guest image contains no SSH key. Generate our
+                // keypair in-app if needed and pass the public key via
+                // fw_cfg; the guest installs it as authorized_keys on
+                // boot. Fail before launching QEMU if this breaks —
+                // a VM we cannot SSH into is useless to the app.
+                val sshPublicKey = SshKeyManager(paths).ensureKeyPair()
+                VmRepository.update {
+                    it.copy(setup = it.setup.copy(sshKeyPresent = true))
+                }
                 // Port forwards saved while the VM was stopped apply now.
                 val extraForwards = VmRepository.state.value.portForwards
                     .filter { !it.builtIn }
                 val command = QemuCommand.build(
                     paths, config, kvmAvailable = kvm, extraForwards = extraForwards,
+                    sshPublicKey = sshPublicKey,
                 )
                 appendLog("Starting: ${command.joinToString(" ")}")
                 appendLog(

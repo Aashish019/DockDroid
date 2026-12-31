@@ -25,17 +25,52 @@ import java.io.File
  *   start. The option ROM is only needed for PXE network boot; we boot
  *   from disk via edk2, which has native virtio drivers, and the guest
  *   kernel drives the devices after that.
+ * - The app's SSH public key is passed via fw_cfg
+ *   (opt/dockdroid/ssh_pubkey) on every boot. The public guest image
+ *   contains no key; a guest OpenRC service installs this one as
+ *   ~docker/.ssh/authorized_keys. See SshKeyManager / docs/SSH.md.
  */
 object QemuCommand {
 
     fun isKvmUsable(kvmDevice: File = File("/dev/kvm")): Boolean =
         kvmDevice.exists() && kvmDevice.canRead() && kvmDevice.canWrite()
 
+    /** fw_cfg entry name the guest reads its SSH public key from. */
+    const val FW_CFG_SSH_PUBKEY = "opt/dockdroid/ssh_pubkey"
+
+    /**
+     * Escape a value for QEMU's comma-separated option syntax: a literal
+     * comma must be doubled (,,) or QEMU would split the value there.
+     * The command is passed as argv (no shell), so spaces need no
+     * escaping, but control characters/newlines are rejected outright —
+     * a public key line never contains them.
+     */
+    fun escapeFwCfgValue(value: String): String {
+        require(value.isNotBlank()) { "fw_cfg value must not be blank" }
+        require(value.none { it.code < 0x20 || it.code == 0x7f }) {
+            "fw_cfg value contains control characters"
+        }
+        return value.replace(",", ",,")
+    }
+
+    /** `-fw_cfg` argument pair carrying the SSH public key to the guest. */
+    fun fwCfgSshPubkeyArgs(publicKeyLine: String): List<String> {
+        val line = publicKeyLine.trim()
+        require(SshKeyManager.isValidPublicKeyLine(line)) {
+            "not a valid ssh-ed25519 public key line"
+        }
+        return listOf(
+            "-fw_cfg",
+            "name=$FW_CFG_SSH_PUBKEY,string=${escapeFwCfgValue(line)}",
+        )
+    }
+
     fun build(
         paths: VmPaths,
         config: VmConfig = VmConfig.DEFAULT,
         kvmAvailable: Boolean,
         extraForwards: List<PortForward> = emptyList(),
+        sshPublicKey: String? = null,
     ): List<String> {
         val forwards = buildList {
             add(PortForward(config.sshHostPort, config.sshGuestPort, builtIn = true))
@@ -78,6 +113,10 @@ object QemuCommand {
             )
             addAll(listOf("-netdev", netdev))
             addAll(listOf("-device", "virtio-net-pci,netdev=net0,romfile="))
+            // SSH public key for the guest (image itself is key-free).
+            if (sshPublicKey != null) {
+                addAll(fwCfgSshPubkeyArgs(sshPublicKey))
+            }
             // QMP control channel over a Unix socket in our private filesDir.
             addAll(listOf("-qmp", "unix:${paths.qmpSocket.absolutePath},server=on,wait=off"))
             addAll(listOf("-pidfile", paths.pidFile.absolutePath))

@@ -14,14 +14,34 @@
 #   1. Download Alpine's generic aarch64 cloud/virt image (qcow2).
 #   2. Grow it, boot it once under qemu-system-aarch64 on your dev machine,
 #      and provision it over SSH with scripts/provision-alpine.sh
-#      (Docker Engine + Compose plugin + OpenSSH + docker user + your key).
-#   3. Shut down cleanly, compress with qemu-img + xz into app assets.
+#      (Docker Engine + Compose plugin + OpenSSH + docker user).
+#   3. Verify no SSH key is baked in, shut down cleanly, compress with
+#      qemu-img + xz, and publish as a release asset (the app downloads
+#      it on first run and verifies SHA-256 — see DownloadConfig).
+#
+# "sys" install vs generic image: the author's proven Termux reference
+# was installed with setup-alpine in "sys" mode (Alpine installed to
+# disk, traditional layout). Alpine's generic aarch64 cloud image is
+# also a disk-installed system (not diskless/data mode), so it is the
+# closest prebuilt equivalent and is what this script ships; the
+# difference is the starting point (preinstalled image vs ISO
+# installer), not the resulting mode. To reproduce the reference
+# exactly, install from the aarch64 "virt" ISO with setup-alpine sys
+# mode onto a 10 GB qcow2, then run provision-alpine.sh in it.
+# Either way the guest MUST be aarch64 — never reuse an x86_64 disk
+# or ISO (provision-alpine.sh fails if `uname -m` is not aarch64).
+#
+# No SSH key in the public image: the app generates its keypair on the
+# phone and passes the public key via QEMU fw_cfg on every boot. The
+# only key used here is a BUILD-TIME root key for provisioning; it is
+# removed (and its absence verified) before the image is compressed.
 #
 # Prerequisites: qemu-system-aarch64, qemu-img, xz, ssh, curl on the host,
 # plus edk2 UEFI firmware for aarch64 (QEMU_EFI.fd) — the virt machine
 # cannot boot a disk image without firmware.
 # Usage:
-#   SSH_PUBKEY_FILE=~/.ssh/alpine_vm.pub ./scripts/build-alpine-image.sh
+#   BUILD_SSH_PUBKEY_FILE=~/.ssh/alpine_build.pub ./scripts/build-alpine-image.sh
+# (build-time root provisioning key only — never shipped in the image)
 set -euo pipefail
 
 # Pinned branch; bump deliberately. v3.21 reached end of support
@@ -34,18 +54,25 @@ DISK_SIZE="${DISK_SIZE:-10G}"
 WORK_DIR="${WORK_DIR:-$PWD/.alpine-build}"
 ASSETS_DIR="$PWD/app/src/main/assets"
 OUT_XZ="$ASSETS_DIR/alpine-docker-aarch64.qcow2.xz"
-: "${SSH_PUBKEY_FILE:?Set SSH_PUBKEY_FILE to the public key to bake into the guest}"
+# Build-time root key only. SSH_PUBKEY_FILE is accepted as a legacy
+# alias; despite the old name this key is NOT baked into the image.
+BUILD_SSH_PUBKEY_FILE="${BUILD_SSH_PUBKEY_FILE:-${SSH_PUBKEY_FILE:-}}"
+: "${BUILD_SSH_PUBKEY_FILE:?Set BUILD_SSH_PUBKEY_FILE to a build-time root public key (removed before shipping)}"
+SSH_PUBKEY_FILE="$BUILD_SSH_PUBKEY_FILE"
 
 mkdir -p "$WORK_DIR" "$ASSETS_DIR"
 cd "$WORK_DIR"
 
 # --- 1. Base image ----------------------------------------------------------
-# Alpine publishes generic aarch64 images under:
-#   https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/releases/aarch64/
-# The exact filename changes per point release (e.g.
-# generic_alpine-3.25.x-aarch64-uefi-cloudinit-r0.qcow2). Check the mirror
-# listing and set ALPINE_IMAGE_URL to the real file. No checksum is
-# hard-coded: set ALPINE_IMAGE_SHA256 from the mirror's .sha256 file.
+# Alpine publishes aarch64 cloud images under:
+#   https://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/releases/cloud/
+# The exact filename changes per point release (verified 2026-12-31:
+# alpine-3.25.1-aarch64-cloudinit-r0.qcow2 and
+# alpine-3.25.1-aarch64-tiny-r0.qcow2; the aarch64 "virt" ISO for a
+# sys-mode install is releases/aarch64/alpine-virt-3.25.1-aarch64.iso).
+# Check the mirror listing and set ALPINE_IMAGE_URL to the real aarch64
+# file — never the x86_64 one. No checksum is hard-coded: set
+# ALPINE_IMAGE_SHA256 from the mirror's checksum file.
 : "${ALPINE_IMAGE_URL:?Set ALPINE_IMAGE_URL to the generic aarch64 qcow2 on the Alpine mirror}"
 case "$ALPINE_IMAGE_URL" in
   *x86_64*|*x86*)
@@ -106,10 +133,18 @@ off for the shipped image.)
 
 Then from the host, provision AS ROOT (no sudo involved):
 
-  scp -P 2222 scripts/provision-alpine.sh "$SSH_PUBKEY_FILE" root@127.0.0.1:/tmp/
-  ssh -p 2222 root@127.0.0.1 \
-    'SSH_PUBKEY_FILE=/tmp/$(basename "$SSH_PUBKEY_FILE") sh /tmp/provision-alpine.sh'
-  ssh -p 2222 root@127.0.0.1 'docker info && docker compose version'
+  scp -P 2222 scripts/provision-alpine.sh root@127.0.0.1:/tmp/
+  ssh -p 2222 root@127.0.0.1 'sh /tmp/provision-alpine.sh'
+  # provision-alpine.sh already failed the build if uname -m != aarch64.
+  ssh -p 2222 root@127.0.0.1 'uname -m && docker info && docker compose version'
+  # Optional smoke test (pulls images into the guest — prune after):
+  #   ssh -p 2222 root@127.0.0.1 'docker run --rm hello-world'
+  #   ssh -p 2222 root@127.0.0.1 'docker run -d --name nginx -p 8080:80 nginx:alpine'
+  #   ssh -p 2222 root@127.0.0.1 'wget -qO- http://127.0.0.1:8080/ | head'
+  #   ssh -p 2222 root@127.0.0.1 'docker rm -f nginx; docker image prune -af'
+  # Remove the build-time root key and VERIFY no key ships in the image:
+  ssh -p 2222 root@127.0.0.1 'rm -f /root/.ssh/authorized_keys /home/docker/.ssh/authorized_keys'
+  ssh -p 2222 root@127.0.0.1 'test ! -e /root/.ssh/authorized_keys && test ! -e /home/docker/.ssh/authorized_keys && grep -q "^PermitRootLogin no" /etc/ssh/sshd_config && echo KEY-FREE-IMAGE-OK'
   ssh -p 2222 root@127.0.0.1 'poweroff'
 
 Press Enter here only AFTER the guest has powered off cleanly.
@@ -121,5 +156,9 @@ qemu-img convert -O qcow2 -c alpine-docker-aarch64.qcow2 alpine-docker-aarch64.s
 xz -T0 -9 -c alpine-docker-aarch64.shrunk.qcow2 > "$OUT_XZ"
 ls -lh "$OUT_XZ"
 echo "Done: $OUT_XZ"
-echo "Reminder: the matching PRIVATE key must end up at files/ssh/id_ed25519"
-echo "inside the app (see docs/SSH.md). Never commit it."
+echo "SHA-256 (pin this + the release URL in DownloadConfig):"
+sha256sum "$OUT_XZ" | tee "$OUT_XZ.sha256"
+echo "Publish $OUT_XZ and QEMU_EFI.fd as release assets (e.g. GitHub"
+echo "Releases), then pin URL + SHA-256 + sizes in DownloadConfig.kt."
+echo "The image contains NO SSH key: the app generates its keypair on"
+echo "the phone and passes the public key via fw_cfg (docs/SSH.md)."

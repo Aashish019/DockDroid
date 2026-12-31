@@ -77,7 +77,13 @@ Key design decisions:
 - **Clean shutdown first**: QMP `system_powerdown` (ACPI), wait, and only
   then `destroy()` / `destroyForcibly()`. Killing QEMU cold risks guest
   filesystem corruption.
-- **SSH key auth only.** No hardcoded password anywhere. See `docs/SSH.md`.
+- **SSH key auth only, no key in the image.** The app generates its
+  Ed25519 keypair on the phone and passes the public key to the guest
+  via QEMU fw_cfg on every boot; a guest service installs it as
+  `authorized_keys`. No hardcoded password anywhere. See `docs/SSH.md`.
+- **Guest image + firmware download on first run** (HTTPS, resumable,
+  SHA-256 verified, free-space checked, atomically installed). QEMU
+  itself is never downloaded — it stays in jniLibs.
 - **Dynamic port forwards** use HMP `hostfwd_add`/`hostfwd_remove` through
   QMP's `human-monitor-command`, so they apply without rebooting the VM.
 - **Nothing fake is committed**: no placeholder binaries, no dummy qcow2,
@@ -102,13 +108,16 @@ Key design decisions:
 │               ├── QemuCommand.kt     # command-line builder (unit-tested)
 │               ├── QmpClient.kt       # QMP over Unix socket
 │               ├── DockerController.kt# SSH bridge + docker ps parsing
-│               ├── AssetProvisioner.kt# first-run .qcow2.xz extraction
+│               ├── AssetProvisioner.kt# first-run download + extraction
+│               ├── AssetDownloader.kt # resume + SHA-256 + space check
+│               ├── DownloadConfig.kt  # pinned release URLs/hashes
+│               ├── SshKeyManager.kt   # in-app Ed25519 key generation
 │               ├── VmModels.kt / VmRepository.kt
 ├── scripts/
 │   ├── build-qemu-android.sh       # cross-compile QEMU (best-effort)
 │   ├── build-alpine-image.sh       # build guest image (best-effort)
 │   └── provision-alpine.sh         # run inside guest: Docker + SSH setup
-├── docs/SSH.md, docs/LICENSING.md
+├── docs/SSH.md, docs/LICENSING.md, docs/MEASUREMENTS.md
 └── .github/workflows/android.yml   # unit tests + debug APK on push
 ```
 
@@ -137,10 +146,10 @@ libqemu-system-aarch64.so   libqemu-img.so   lib*.so (dependencies)
 ```
 
 You also need UEFI firmware for the aarch64 `virt` machine — without it
-QEMU cannot boot from the disk image. Put an edk2 `QEMU_EFI.fd` at
-`files/vm/QEMU_EFI.fd` inside the app's private storage (the setup
-checklist shows whether it is present); when present, the app passes
-`-bios` automatically.
+QEMU cannot boot from the disk image. The app downloads `QEMU_EFI.fd`
+on first run (same verified flow as the guest image) to
+`files/vm/QEMU_EFI.fd` and passes `-bios` automatically. QEMU itself
+stays in jniLibs and is never downloaded.
 
 `scripts/build-qemu-android.sh` is a best-effort cross-compile recipe and
 is honest about the hard part (glib/pixman/libslirp for Bionic). Studying
@@ -148,32 +157,55 @@ Termux's `qemu-system-aarch64-headless` build recipes is strongly
 recommended. QEMU is GPL-2.0 — see `docs/LICENSING.md` before distributing
 an APK that contains it.
 
-### 2. Alpine + Docker guest image
+### 2. Alpine + Docker guest image (downloaded on first run)
 
-Place `alpine-docker-aarch64.qcow2.xz` in `app/src/main/assets/`
-(see that folder's README). `scripts/build-alpine-image.sh` +
-`scripts/provision-alpine.sh` describe the flow: Alpine aarch64 generic
-image (pinned to **v3.25**, the current stable — v3.21 is end-of-life and
-Docker lives in the community repo, which is only maintained for the
-latest branch) → boot once → provision **as root** (serial console, then
-root SSH; no sudo-before-sudo-exists) → install Docker Engine, Compose
-plugin, OpenSSH, pin guest DNS, grow the root partition to the resized
-disk →
-create the `docker` user with your SSH public key → clean shutdown →
-compress. On first launch the app extracts it to `files/vm/alpine.qcow2`
-with a progress bar.
+The guest image is **not bundled in the APK**. On first run the app
+downloads `alpine-docker-aarch64.qcow2.xz` and `QEMU_EFI.fd` over
+HTTPS with resume (HTTP Range), verifies SHA-256 against hashes pinned
+in `DownloadConfig.kt`, checks free space (download + extracted 10 GB
+image + headroom) before and during the download, and installs
+atomically — a hash mismatch deletes the download, never boots it.
+Until a release is published, `DownloadConfig` URLs/hashes are
+deliberately null and the setup checklist says "download not
+configured" instead of fetching anything unverified. (A bundled
+`app/src/main/assets/alpine-docker-aarch64.qcow2.xz` is still honoured
+for development builds.)
 
-Reference config, proven manually in Termux on a phone (2026-12-31):
-Alpine **3.25.1** QEMU VM, **2048 MB** RAM, **10 GB** disk, installed in
-**"sys" mode**, with Docker + `nginx:alpine` working. Build the guest
-image to that reference, but for **aarch64** — do not reuse an x86_64
-disk image.
+To publish: build the image, upload `alpine-docker-aarch64.qcow2.xz`
+and `QEMU_EFI.fd` as release assets (e.g. GitHub Releases on this
+repo), then pin their URLs, SHA-256 hashes and sizes in
+`DownloadConfig.kt`.
 
-### 3. SSH key
+`scripts/build-alpine-image.sh` + `scripts/provision-alpine.sh`
+describe the build: Alpine aarch64 generic image (pinned to **v3.25**,
+the current stable — v3.21 is end-of-life and Docker lives in the
+community repo, which is only maintained for the latest branch) →
+boot once → provision **as root** (serial console, then root SSH; no
+sudo-before-sudo-exists) → install Docker Engine, Compose plugin,
+OpenSSH, pin guest DNS, grow the root partition to the resized disk,
+create the `docker` user, install the fw_cfg SSH-key service →
+**verify no SSH key is baked in** → clean shutdown → compress.
+Provisioning fails if the guest is not aarch64 (`uname -m` check).
+On first launch the app downloads and extracts it to
+`files/vm/alpine.qcow2` with a progress bar.
 
-Generate a dedicated keypair for the VM, bake the **public** key into the
-guest image, and put the **private** key at `files/ssh/id_ed25519` inside
-the app's private storage. Full details and the current provisioning gap:
+Reference config, proven manually in Termux on an unrooted phone
+(2026-12-31): Alpine **3.25.1** QEMU VM, **2048 MB** RAM, **10 GB**
+disk, installed in **"sys" mode**, with Docker + `hello-world` +
+`nginx:alpine` working. Build the guest image to that reference, but
+for **aarch64** — do not reuse an x86_64 disk image (the ISO in the
+folder was x86_64). The generic cloud image used by the build script
+is also a disk-installed system; see the script header for the
+sys-install difference. Timing commands for the phone:
+`docs/MEASUREMENTS.md`.
+
+### 3. SSH key (generated in-app, passed via fw_cfg)
+
+Nothing to do: the app generates an Ed25519 keypair on first run,
+keeps the private key in app-private storage, and passes the public
+key to QEMU via `-fw_cfg name=opt/dockdroid/ssh_pubkey,...` on every
+boot. The guest image contains **no SSH key**; a guest OpenRC service
+installs the fw_cfg key as `~docker/.ssh/authorized_keys`. Details:
 `docs/SSH.md`. Never commit a private key.
 
 ## Using it
@@ -182,7 +214,9 @@ the app's private storage. Full details and the current provisioning gap:
 2. Tap **Start VM**. Under TCG emulation, give the guest several minutes;
    the status flips to READY once Docker answers over SSH.
 3. **Containers** tab: refresh, start/stop/restart, view logs, deploy an
-   image (e.g. `nginx:alpine` publishing guest port 8080).
+   image (default example: `docker run -d --name nginx -p 8080:80
+   nginx:alpine` — guest 8080 is forwarded to phone 8080, so open
+   `http://127.0.0.1:8080` in the phone browser).
 4. **Ports** tab: forward a phone port to a guest port, live, no reboot.
    Built-in forwards: `2222 → guest 22` (SSH), `8080 → guest 8080` (web).
 5. **Open :8080** on the dashboard opens the forwarded web port in your
@@ -214,7 +248,9 @@ the app's private storage. Full details and the current provisioning gap:
 - [x] Compile + unit tests green; Gradle wrapper committed
 - [ ] Working QEMU-for-Android build (or documented Termux-recipe port)
 - [ ] Reproducible Alpine+Docker image build, published as a release asset
-- [ ] In-app SSH key generation + first-boot key injection
+      (first-run download code is in; URL/SHA-256 pinning awaits a release)
+- [x] In-app SSH key generation + fw_cfg key injection (guest service
+      included; not yet device-tested)
 - [ ] Interactive terminal tab (SSH session)
 - [ ] VM settings UI (RAM/vCPUs/disk size), snapshots via qemu-img
 - [ ] Compose project management UI (`docker compose up -d` per project)

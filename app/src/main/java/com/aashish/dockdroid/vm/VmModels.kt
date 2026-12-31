@@ -72,8 +72,23 @@ data class SetupCheck(
     val bundledImageAssetPresent: Boolean = false,
     val sshKeyPresent: Boolean = false,
     val firmwarePresent: Boolean = false,
+    /** True once a release URL+SHA-256 is pinned in DownloadConfig. */
+    val imageDownloadConfigured: Boolean = false,
+    val firmwareDownloadConfigured: Boolean = false,
 ) {
-    val canStart: Boolean get() = qemuBinaryPresent && diskImagePresent
+    /**
+     * Everything QEMU needs to boot: binary, disk, and UEFI firmware
+     * (the aarch64 virt machine cannot boot a disk without it). The SSH
+     * key is generated in-app at start time, so it does not gate this.
+     */
+    val canStart: Boolean
+        get() = qemuBinaryPresent && diskImagePresent && firmwarePresent
+
+    /** First-run download/extraction can supply the missing pieces. */
+    val canProvision: Boolean
+        get() = (!diskImagePresent &&
+            (bundledImageAssetPresent || imageDownloadConfigured)) ||
+            (!firmwarePresent && firmwareDownloadConfigured)
 }
 
 data class VmStats(
