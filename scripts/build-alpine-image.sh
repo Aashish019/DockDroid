@@ -31,10 +31,14 @@
 # Either way the guest MUST be aarch64 — never reuse an x86_64 disk
 # or ISO (provision-alpine.sh fails if `uname -m` is not aarch64).
 #
-# No SSH key in the public image: the app generates its keypair on the
-# phone and passes the public key via QEMU fw_cfg on every boot. The
-# only key used here is a BUILD-TIME root key for provisioning; it is
-# removed (and its absence verified) before the image is compressed.
+# No secrets in the public image: no private keys (user, root, TLS,
+# SSH host keys — host keys generate on first boot), no fixed or
+# blank passwords (docker key-only '*', root locked). The app
+# generates its keypair on the phone and passes the public key via
+# QEMU fw_cfg on every boot. The only key used here is a BUILD-TIME
+# root key for provisioning; it is removed and the KEY-FREE-IMAGE
+# assertions (provision-alpine.sh + below) must pass before the
+# image is compressed. Fail the build otherwise.
 #
 # Prerequisites: qemu-system-aarch64, qemu-img, xz, ssh, curl on the host,
 # plus edk2 UEFI firmware for aarch64 (QEMU_EFI.fd) — the virt machine
@@ -142,9 +146,17 @@ Then from the host, provision AS ROOT (no sudo involved):
   #   ssh -p 2222 root@127.0.0.1 'docker run -d --name nginx -p 8080:80 nginx:alpine'
   #   ssh -p 2222 root@127.0.0.1 'wget -qO- http://127.0.0.1:8080/ | head'
   #   ssh -p 2222 root@127.0.0.1 'docker rm -f nginx; docker image prune -af'
-  # Remove the build-time root key and VERIFY no key ships in the image:
-  ssh -p 2222 root@127.0.0.1 'rm -f /root/.ssh/authorized_keys /home/docker/.ssh/authorized_keys'
-  ssh -p 2222 root@127.0.0.1 'test ! -e /root/.ssh/authorized_keys && test ! -e /home/docker/.ssh/authorized_keys && grep -q "^PermitRootLogin no" /etc/ssh/sshd_config && echo KEY-FREE-IMAGE-OK'
+  # Remove the build-time root key + any host keys generated during
+  # the build, then VERIFY no secrets ship in the public image:
+  # no authorized_keys, no SSH host keys (regenerated first boot),
+  # no private-key material, no blank/fixed passwords in shadow
+  # (docker='*' key-only, root locked), sshd key-only config.
+  # provision-alpine.sh already asserted this; re-check after the
+  # build-time key removal because sshd may have generated host
+  # keys during this boot.
+  ssh -p 2222 root@127.0.0.1 'rm -f /root/.ssh/authorized_keys /home/docker/.ssh/authorized_keys /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub'
+  ssh -p 2222 root@127.0.0.1 'ls -l /etc/ssh/ /home/docker/.ssh/ /root/.ssh/ 2>/dev/null; grep -E "^(docker|root):" /etc/shadow | cut -d: -f1,2'
+  ssh -p 2222 root@127.0.0.1 'test ! -e /root/.ssh/authorized_keys && test ! -e /home/docker/.ssh/authorized_keys && ! ls /etc/ssh/ssh_host_* >/dev/null 2>&1 && ! grep -rIl "PRIVATE KEY" /etc /home /root 2>/dev/null | grep -q . && awk -F: "\$2 == \"\" || \$2 ~ /^\\\$/ {bad=1} END {exit bad}" /etc/shadow && grep -q "^PermitRootLogin no" /etc/ssh/sshd_config && grep -q "^PasswordAuthentication no" /etc/ssh/sshd_config && echo KEY-FREE-IMAGE-OK'
   ssh -p 2222 root@127.0.0.1 'poweroff'
 
 Press Enter here only AFTER the guest has powered off cleanly.
@@ -158,7 +170,10 @@ ls -lh "$OUT_XZ"
 echo "Done: $OUT_XZ"
 echo "SHA-256 (pin this + the release URL in DownloadConfig):"
 sha256sum "$OUT_XZ" | tee "$OUT_XZ.sha256"
-echo "Publish $OUT_XZ and QEMU_EFI.fd as release assets (e.g. GitHub"
-echo "Releases), then pin URL + SHA-256 + sizes in DownloadConfig.kt."
-echo "The image contains NO SSH key: the app generates its keypair on"
-echo "the phone and passes the public key via fw_cfg (docs/SSH.md)."
+echo "Publish $OUT_XZ as a GitHub Release asset (firmware is bundled"
+echo "in the APK, not a release asset), then pin URL + SHA-256 + size"
+echo "in DownloadConfig.kt."
+echo "The image contains NO private keys, NO host keys and NO"
+echo "passwords: the app generates its keypair on the phone and"
+echo "passes the public key via fw_cfg; host keys generate on first"
+echo "boot (docs/SSH.md)."

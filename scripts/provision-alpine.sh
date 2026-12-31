@@ -4,7 +4,12 @@
 # stock Alpine aarch64 install into the Docker-ready image.
 # STATUS: best-effort, untested end-to-end. Idempotent where practical.
 #
-# The shipped image contains NO SSH key. The app generates its keypair
+# The shipped image contains NO private keys and NO passwords:
+# no SSH user key, no root key, no TLS keys, no SSH host keys
+# (generated on first boot — see dockdroid-ssh-key service), docker
+# is key-only ('*' in shadow, not a password), root is locked.
+# Assertions at the end of this script fail the build otherwise.
+# The app generates its keypair
 # on the phone and passes the public key via QEMU fw_cfg
 # (opt/dockdroid/ssh_pubkey) on every boot; this script installs an
 # OpenRC service that reads it and writes ~docker/.ssh/authorized_keys.
@@ -121,8 +126,11 @@ fi
 
 # `adduser -D` leaves the account LOCKED ('!' in /etc/shadow), and sshd
 # with UsePAM=no (Alpine default) may reject even key-based login for
-# locked accounts. Set the password field to '*': no password login is
-# possible, but the account is not locked, so key auth works.
+# locked accounts. Set the password field to '*': '*' is NOT a
+# password and NOT blank — no password can ever match it, so password
+# login is impossible, but the account is not locked, so key auth
+# works. (Blank would be an empty field; a fixed password would be a
+# $hash. Both are rejected by the assertions below.)
 echo 'docker:*' | chpasswd -e
 
 # Passwordless sudo for the docker user so the app can `sudo poweroff`.
@@ -146,6 +154,15 @@ cat > /usr/local/sbin/dockdroid-install-ssh-key <<'EOS'
 # Install the app SSH public key passed via QEMU fw_cfg. See
 # scripts/provision-alpine.sh in the DockDroid repo.
 set -u
+# SSH host keys are NOT baked into the public image (every install
+# would share the same host private key). Generate them on first
+# boot if missing; later boots keep the generated keys. This runs
+# before sshd (OpenRC depend). Alpine's sshd init may also do this,
+# but do not rely on it.
+if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+  echo "dockdroid-ssh-key: generating SSH host keys (first boot)"
+  ssh-keygen -A
+fi
 FW_CFG_DIR=/sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey
 KEY=""
 for candidate in "$FW_CFG_DIR/raw" "$FW_CFG_DIR" \
@@ -206,6 +223,11 @@ if [ -e /home/docker/.ssh/authorized_keys ] || [ -e /root/.ssh/authorized_keys ]
 fi
 
 # --- Services ------------------------------------------------------------------
+# networking must also be in boot: the tiny cloud image only enables
+# it in default, and docker (boot) then fails with "cannot start
+# docker as networking would not start" (found in boot verification
+# of the first built image, 2026-12-31).
+rc-update add networking boot || true
 rc-update add docker boot
 rc-update add sshd boot
 rc-service docker start || true
@@ -220,5 +242,65 @@ grep -q '^PasswordAuthentication' /etc/ssh/sshd_config || \
   echo 'PasswordAuthentication no' >> /etc/ssh/sshd_config
 grep -q '^PermitRootLogin' /etc/ssh/sshd_config || \
   echo 'PermitRootLogin no' >> /etc/ssh/sshd_config
+
+# --- No secrets in the public image -------------------------------------------
+# Root: locked, no password login (PermitRootLogin no above). Locking
+# here does not kill a build-time root SSH session already connected.
+echo 'root:!' | chpasswd -e
+
+# Delete SSH host keys generated during provisioning/build. They are
+# regenerated on first boot by dockdroid-ssh-key (ssh-keygen -A).
+# A baked-in host private key would be identical for every install.
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+
+# Assertions — fail the build rather than ship secrets. Checks:
+#  - no authorized_keys (docker/root), no host keys
+#  - no private-key material in /etc, /home, /root
+#  - /etc/shadow: no blank passwords, no password hashes anywhere;
+#    docker is exactly '*', root is locked ('!' or '*')
+#  - sshd_config: PermitRootLogin no, PasswordAuthentication no
+FAIL=0
+for f in /home/docker/.ssh/authorized_keys /root/.ssh/authorized_keys; do
+  [ -e "$f" ] && { echo "ERROR: $f present in image" >&2; FAIL=1; }
+done
+if ls /etc/ssh/ssh_host_* >/dev/null 2>&1; then
+  echo "ERROR: SSH host keys present in image:" >&2
+  ls -l /etc/ssh/ssh_host_* >&2
+  FAIL=1
+fi
+if grep -rIl 'PRIVATE KEY' /etc /home /root 2>/dev/null | grep -q .; then
+  echo "ERROR: private key material found in image:" >&2
+  grep -rIl 'PRIVATE KEY' /etc /home /root 2>/dev/null >&2
+  FAIL=1
+fi
+# shadow field 2: empty = blank password, $... = fixed password hash.
+if awk -F: '$2 == "" || $2 ~ /^\$/ {print "ERROR: usable password for " $1; bad=1} END {exit bad}' /etc/shadow; then
+  :
+else
+  FAIL=1
+fi
+DOCKER_SHADOW="$(awk -F: '$1 == "docker" {print $2}' /etc/shadow)"
+[ "$DOCKER_SHADOW" = "*" ] || {
+  echo "ERROR: docker shadow field is '$DOCKER_SHADOW', expected '*'" >&2
+  FAIL=1
+}
+ROOT_SHADOW="$(awk -F: '$1 == "root" {print $2}' /etc/shadow)"
+case "$ROOT_SHADOW" in
+  '!'|'*'|'!!') ;;
+  *) echo "ERROR: root shadow field '$ROOT_SHADOW' is not locked" >&2; FAIL=1 ;;
+esac
+grep -q '^PermitRootLogin no' /etc/ssh/sshd_config || {
+  echo "ERROR: PermitRootLogin no not set" >&2; FAIL=1; }
+grep -q '^PasswordAuthentication no' /etc/ssh/sshd_config || {
+  echo "ERROR: PasswordAuthentication no not set" >&2; FAIL=1; }
+echo "Image /etc/ssh contents:"
+ls -l /etc/ssh/
+echo "Shadow entries (docker/root):"
+grep -E '^(docker|root):' /etc/shadow | cut -d: -f1,2
+if [ "$FAIL" -ne 0 ]; then
+  echo "ERROR: KEY-FREE-IMAGE CHECK FAILED — do not ship this image." >&2
+  exit 1
+fi
+echo "KEY-FREE-IMAGE-OK: no private keys, no host keys, no passwords"
 
 echo "Provisioning done. Verify with: docker info && docker compose version"

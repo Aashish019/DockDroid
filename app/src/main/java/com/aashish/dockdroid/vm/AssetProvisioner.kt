@@ -15,12 +15,14 @@ import java.io.InputStream
 /**
  * First-run provisioning of the guest disk image and UEFI firmware.
  *
- * Neither is bundled in the APK. The normal path is a first-run
- * download (see [AssetDownloader] / [DownloadConfig]): HTTPS, resume,
- * SHA-256 verification, free-space check, atomic install. A bundled
- * assets/alpine-docker-aarch64.qcow2.xz is still supported for
- * development builds. QEMU itself is never downloaded — it ships in
- * jniLibs (see README).
+ * The disk image is a first-run download (see [AssetDownloader] /
+ * [DownloadConfig]): HTTPS, resume, SHA-256 verification, free-space
+ * check, atomic install. A bundled assets/alpine-docker-aarch64.qcow2.xz
+ * is still supported for development builds. Firmware is bundled in
+ * the APK as assets/firmware/QEMU_EFI.fd (edk2-aarch64-code.fd, proven
+ * on the author's phone with `-bios`) and installed to
+ * files/vm/QEMU_EFI.fd with SHA-256 verification — no download.
+ * QEMU itself is never downloaded — it ships in jniLibs (see README).
  *
  * When nothing is configured the app says so clearly instead of
  * pretending; that is what [SetupCheck] is for.
@@ -38,6 +40,14 @@ class AssetProvisioner(
         } catch (e: Exception) {
             false
         }
+        // Firmware asset is compressed in the APK, so openFd() would
+        // throw; list the assets/firmware directory instead.
+        val firmwareAssetPresent = try {
+            context.assets.list("firmware")
+                ?.contains(FirmwareConfig.FILE_NAME) == true
+        } catch (e: Exception) {
+            false
+        }
         return SetupCheck(
             qemuBinaryPresent = paths.qemuBinary.exists(),
             qemuImgPresent = paths.qemuImgBinary.exists(),
@@ -47,7 +57,7 @@ class AssetProvisioner(
             sshKeyPresent = paths.sshPrivateKey.exists(),
             firmwarePresent = paths.firmware.exists() && paths.firmware.length() > 0,
             imageDownloadConfigured = DownloadConfig.diskImage.isConfigured,
-            firmwareDownloadConfigured = DownloadConfig.firmware.isConfigured,
+            bundledFirmwareAssetPresent = firmwareAssetPresent,
         )
     }
 
@@ -112,29 +122,73 @@ class AssetProvisioner(
         }
     }
 
-    /** Download the UEFI firmware if missing (hash-verified, resumable). */
+    /**
+     * Install the bundled UEFI firmware to files/vm/QEMU_EFI.fd.
+     * The asset is edk2-aarch64-code.fd (proven on the author's phone:
+     * `-bios` boots Alpine), placed in the APK by
+     * scripts/fetch-termux-qemu.py. Copied to a temp file, SHA-256
+     * verified against [FirmwareConfig.SHA256], then atomically
+     * installed. An already-installed file is kept only if its hash
+     * matches; a wrong/corrupt file is replaced, never booted.
+     */
     suspend fun provisionFirmware(
         onProgress: (Float) -> Unit = {},
         onStage: (String) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            if (paths.firmware.exists() && paths.firmware.length() > 0) {
+            if (paths.firmware.exists() &&
+                paths.firmware.length() == FirmwareConfig.SIZE_BYTES &&
+                AssetDownloader.verifySha256(paths.firmware, FirmwareConfig.SHA256)
+            ) {
                 onProgress(1f)
                 return@runCatching paths.firmware
             }
-            if (!DownloadConfig.firmware.isConfigured) {
-                throw IllegalStateException(
-                    "UEFI firmware (QEMU_EFI.fd) is missing and its download " +
-                        "is not configured yet (DownloadConfig). The aarch64 " +
-                        "virt machine cannot boot a disk without firmware."
-                )
-            }
-            onStage("Downloading UEFI firmware…")
-            downloader.download(DownloadConfig.firmware, paths.firmware) { done, total ->
-                if (total != null && total > 0) {
-                    onProgress((done.toFloat() / total).coerceIn(0f, 1f))
+            onStage("Installing UEFI firmware…")
+            val tmp = File(paths.vmDir, "QEMU_EFI.fd.tmp")
+            tmp.delete()
+            try {
+                var copied = 0L
+                context.assets.open(FirmwareConfig.ASSET_PATH).use { raw ->
+                    BufferedInputStream(raw).use { input ->
+                        BufferedOutputStream(FileOutputStream(tmp)).use { out ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                copied += read
+                                onProgress(
+                                    (copied.toFloat() / FirmwareConfig.SIZE_BYTES)
+                                        .coerceIn(0f, 1f)
+                                )
+                            }
+                        }
+                    }
                 }
-            }.getOrThrow()
+                check(tmp.length() == FirmwareConfig.SIZE_BYTES) {
+                    "Bundled firmware has wrong size: ${tmp.length()} bytes, " +
+                        "expected ${FirmwareConfig.SIZE_BYTES}."
+                }
+                check(AssetDownloader.verifySha256(tmp, FirmwareConfig.SHA256)) {
+                    "Bundled firmware SHA-256 mismatch — refusing to install " +
+                        "unverified firmware. Rebuild with " +
+                        "scripts/fetch-termux-qemu.py."
+                }
+                AssetDownloader.installAtomically(tmp, paths.firmware)
+            } catch (e: Exception) {
+                tmp.delete()
+                if (e is java.io.FileNotFoundException) {
+                    throw IllegalStateException(
+                        "Bundled UEFI firmware asset " +
+                            "'${FirmwareConfig.ASSET_PATH}' is missing from " +
+                            "this APK. Build with " +
+                            "scripts/fetch-termux-qemu.py before " +
+                            "assembleDebug (CI does this). The aarch64 virt " +
+                            "machine cannot boot a disk without firmware."
+                    )
+                }
+                throw e
+            }
             onProgress(1f)
             paths.firmware
         }

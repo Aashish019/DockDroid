@@ -1,0 +1,76 @@
+DockDroid — third-party licence notices
+========================================
+
+This APK contains QEMU binaries. A public CI artifact containing
+them is a distribution of GPL binaries, so this notice ships inside
+the APK (assets/licences/QEMU-LICENCE.txt) and the corresponding
+source is available at the links below.
+
+QEMU 11.1.4 (Termux package version 1:11.1.4)
+---------------------------------------------
+QEMU is free software licensed under the GNU General Public License
+version 2 (GPL-2.0), with some parts under the GNU Lesser General
+Public License version 2.1 or later (LGPL-2.1+).
+
+This APK bundles Termux's Android build of QEMU
+(qemu-system-aarch64-headless and qemu-utils, renamed to
+libqemu-system-aarch64.so / libqemu-img.so in jniLibs, with soname
+renames and RUNPATH patched to $ORIGIN by
+scripts/fetch-termux-qemu.py in the DockDroid repository; those
+renames do not change the licence obligations).
+
+Corresponding source:
+  - QEMU upstream source (release 11.1.4):
+      https://download.qemu.org/qemu-11.1.4.tar.xz
+      https://www.qemu.org/download/
+  - QEMU source repository (tag v11.1.4):
+      https://gitlab.com/qemu-project/qemu/-/tree/v11.1.4
+  - Termux build recipes (the exact build scripts used for these
+    binaries, including patches):
+      https://github.com/termux/termux-packages/tree/master/packages/qemu-system-aarch64-headless
+      https://github.com/termux/termux-packages/tree/master/packages/qemu-utils
+      https://github.com/termux/termux-packages/tree/master/packages/qemu-common
+  - DockDroid packaging script and bundle manifest (every bundled
+    package and version):
+      https://github.com/Aashish019/DockDroid
+      (scripts/fetch-termux-qemu.py, docs/QEMU-PACKAGING.md)
+
+You may obtain, use, modify and redistribute QEMU under the terms
+of the GPL-2.0. The full GPL-2.0 text is at:
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+and the LGPL-2.1 text at:
+  https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+QEMU dependencies bundled in jniLibs
+------------------------------------
+The APK also bundles the libraries QEMU links against, as built by
+Termux (glib, pixman, libslirp, libffi, zlib, OpenSSL, GnuTLS,
+SPICE, GStreamer, audio libraries and others; the fetch script's
+bundle manifest lists every package and version). Their licences
+include LGPL (glib), MIT (pixman, libffi), BSD-3-Clause (libslirp),
+Apache-2.0 (OpenSSL 3) and others. Source for each is available
+from the Termux build recipes:
+  https://github.com/termux/termux-packages/tree/master/packages
+and from each project's upstream site. Keep their notices intact
+when redistributing.
+
+edk2 UEFI firmware (assets/firmware/QEMU_EFI.fd)
+------------------------------------------------
+edk2-aarch64-code.fd from Termux's qemu-common package, TianoCore
+edk2, primarily BSD-2-Clause-Patent. The full licence texts as
+shipped by QEMU are in assets/licences/edk2-licenses.txt in this
+APK (extracted by scripts/fetch-termux-qemu.py). Source:
+  https://github.com/tianocore/edk2
+
+Guest image (downloaded on first run, not in this APK)
+------------------------------------------------------
+Alpine Linux (packages under their own licences, mostly
+MIT/BSD/GPL; https://alpinelinux.org) with Docker Engine, Docker
+CLI and Docker Compose (Apache-2.0;
+https://github.com/docker). The guest image contains no SSH key.
+
+DockDroid itself
+----------------
+DockDroid's own code is MIT-licensed; see the LICENSE file in
+https://github.com/Aashish019/DockDroid. That does not relicense
+any of the components above.

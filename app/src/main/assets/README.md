@@ -1,10 +1,18 @@
 # assets — optional bundled guest image (dev builds only)
 
-The normal path is a **first-run download**: the app fetches
-`alpine-docker-aarch64.qcow2.xz` and `QEMU_EFI.fd` over HTTPS
-(resumable, SHA-256 verified against `DownloadConfig.kt`, free-space
-checked) and extracts the image to `filesDir/vm/alpine.qcow2`.
-QEMU itself ships in `jniLibs/arm64-v8a/` and is never downloaded.
+The guest image is a **first-run download**: the app fetches
+`alpine-docker-aarch64.qcow2.xz` over HTTPS (resumable, SHA-256
+verified against `DownloadConfig.kt`, free-space checked) and
+extracts it to `filesDir/vm/alpine.qcow2`. QEMU itself ships in
+`jniLibs/arm64-v8a/` and is never downloaded.
+
+`firmware/QEMU_EFI.fd` (edk2-aarch64-code.fd, proven on the author's
+phone with `-bios`) and `licences/edk2-licenses.txt` are placed here
+by `scripts/fetch-termux-qemu.py` before `assembleDebug` (CI does
+this); both are git-ignored. `licences/QEMU-LICENCE.txt` is committed
+and must stay in the APK — a public CI artifact with QEMU inside
+distributes GPL binaries. The app installs the firmware to
+`filesDir/vm/QEMU_EFI.fd`, SHA-256 verified against `FirmwareConfig`.
 
 For development you may instead bundle the image here before building:
 

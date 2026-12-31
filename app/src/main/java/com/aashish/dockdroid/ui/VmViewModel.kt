@@ -94,13 +94,14 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * First-run setup: generate the SSH keypair in-app, download the
-     * firmware and guest image (resumable, SHA-256 verified — see
-     * AssetDownloader), extract the image. Each step is a no-op when
+     * First-run setup: generate the SSH keypair in-app, install the
+     * bundled firmware, download the guest image (resumable, SHA-256
+     * verified — see AssetDownloader), extract the image. Each step
+     * is a no-op when
      * already done, so this is safe to tap again after an interruption.
      */
     fun provisionImage() {
-        if (!tryBegin("provision", "Downloading guest image + firmware")) return
+        if (!tryBegin("provision", "Setting up guest image + firmware")) return
         viewModelScope.launch {
             try {
             VmRepository.update {

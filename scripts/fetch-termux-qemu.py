@@ -24,6 +24,12 @@ API 24+). This script reuses those binaries:
      LD_LIBRARY_PATH / linker-namespace behaviour.
   6. Verifies: every DT_NEEDED is bundled or an Android system lib,
      every file is AArch64, no RUNPATH points at the Termux prefix.
+  7. Also fetches qemu-common (21 MB .deb) and extracts ONLY
+     edk2-aarch64-code.fd -> assets/firmware/QEMU_EFI.fd (bundled
+     firmware, proven on the author's phone with -bios; the app
+     installs it to files/vm/QEMU_EFI.fd, SHA-256 verified against
+     FirmwareConfig) and edk2-licenses.txt -> assets/licences/.
+     The other ~350 MB of qemu-common data is not extracted.
 
 Measured 2026-12-31 against QEMU 1:11.1.4: 72 packages downloaded
 (33.7 MB of .debs; the full apt dependency closure would be 96
@@ -47,10 +53,14 @@ Binaries are git-ignored and must never be committed.
 
 Usage:
   python3 scripts/fetch-termux-qemu.py [--out DIR] [--work DIR]
+      [--firmware-out FILE] [--licences-out DIR]
 Defaults: --out app/src/main/jniLibs/arm64-v8a
           --work .qemu-termux-build (git-ignored)
-Requires: python3, readelf, dpkg-deb (or ar+tar fallback is NOT
-implemented — install dpkg), network access to packages.termux.dev.
+          --firmware-out app/src/main/assets/firmware/QEMU_EFI.fd
+          --licences-out app/src/main/assets/licences
+Requires: python3 (stdlib only), readelf, dpkg-deb, tar, network
+access to packages.termux.dev. CI-safe: non-interactive, fails
+loudly (non-zero exit) on any verification mismatch.
 """
 import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys
 import urllib.parse, urllib.request
@@ -58,6 +68,16 @@ import urllib.parse, urllib.request
 BASE = 'https://packages.termux.dev/apt/termux-main/'
 SYSTEM = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so'}
 SEEDS = ['qemu-system-aarch64-headless', 'qemu-utils']
+# Firmware pinned in app FirmwareConfig.kt — keep in sync. If Termux
+# ships a new qemu-common and this hash changes, the script fails
+# loudly instead of silently bundling firmware the app will reject;
+# verify the new file boots, then update both pins.
+FIRMWARE_SHA256 = ('47765fe344818cbc464b1c14ae658fb4b854f5c2ceffa982'
+                   '411731eb4865594d')
+FIRMWARE_MEMBER = ('./data/data/com.termux/files/usr/share/qemu/'
+                   'edk2-aarch64-code.fd')
+EDK2_LICENCES_MEMBER = ('./data/data/com.termux/files/usr/share/qemu/'
+                        'edk2-licenses.txt')
 SEED_ELFS = {
     'libqemu-system-aarch64.so':
         'qemu-system-aarch64-headless/data/data/com.termux/files/usr/bin/qemu-system-aarch64',
@@ -103,6 +123,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default='app/src/main/jniLibs/arm64-v8a')
     ap.add_argument('--work', default='.qemu-termux-build')
+    ap.add_argument('--firmware-out',
+                    default='app/src/main/assets/firmware/QEMU_EFI.fd')
+    ap.add_argument('--licences-out',
+                    default='app/src/main/assets/licences')
     args = ap.parse_args()
     work = os.path.abspath(args.work)
     out_dir = os.path.abspath(args.out)
@@ -121,7 +145,7 @@ def main():
     soname_pkg = parse_contents(os.path.join(work, 'Contents'))
 
     downloaded = {}
-    def download_pkg(name):
+    def download_pkg(name, extract=True):
         if name in downloaded:
             return downloaded[name]
         p = pkgs[name]
@@ -131,10 +155,12 @@ def main():
         sha = hashlib.sha256(open(dest, 'rb').read()).hexdigest()
         if sha != p['SHA256']:
             sys.exit(f'{name}: SHA-256 mismatch vs apt index')
-        extract = os.path.join(work, 'extract', name)
-        if not os.path.exists(extract):
-            os.makedirs(extract)
-            subprocess.run(['dpkg-deb', '-x', dest, extract], check=True)
+        if extract:
+            extract_dir = os.path.join(work, 'extract', name)
+            if not os.path.exists(extract_dir):
+                os.makedirs(extract_dir)
+                subprocess.run(['dpkg-deb', '-x', dest, extract_dir],
+                               check=True)
         downloaded[name] = p
         print(f'  {name} {p["Version"]} ({p["Size"]} B, sha256 ok)')
         return p
@@ -282,6 +308,37 @@ def main():
         sys.exit('VERIFICATION FAILED:\n' + '\n'.join(problems))
     print('ELF closure verified: all NEEDED bundled or system, '
           'RUNPATH=$ORIGIN, all AArch64.')
+    # --- Firmware + edk2 licences from qemu-common -------------------
+    # Download the .deb (SHA-256 verified vs index) but extract only
+    # the two members we ship; qemu-common installs ~350 MB total.
+    download_pkg('qemu-common', extract=False)
+    deb = os.path.join(work, 'debs', 'qemu-common.deb')
+    fw_out = os.path.abspath(args.firmware_out)
+    lic_dir = os.path.abspath(args.licences_out)
+    os.makedirs(os.path.dirname(fw_out), exist_ok=True)
+    os.makedirs(lic_dir, exist_ok=True)
+    for member, dest in [(FIRMWARE_MEMBER, fw_out),
+                         (EDK2_LICENCES_MEMBER,
+                          os.path.join(lic_dir, 'edk2-licenses.txt'))]:
+        # dpkg-deb --fsys-tarfile streams data.tar; tar extracts one
+        # member to stdout. Member names in Termux debs start ./data/.
+        tar = subprocess.run(
+            f"dpkg-deb --fsys-tarfile {deb!r} | tar -xO {member!r}",
+            shell=True, capture_output=True)
+        if tar.returncode != 0 or not tar.stdout:
+            sys.exit(f'failed to extract {member} from qemu-common.deb: '
+                     + tar.stderr.decode(errors='replace')[:500])
+        open(dest, 'wb').write(tar.stdout)
+        print(f'  {member} -> {dest} ({len(tar.stdout)} B)')
+    fw_sha = hashlib.sha256(open(fw_out, 'rb').read()).hexdigest()
+    if fw_sha != FIRMWARE_SHA256:
+        sys.exit(f'firmware SHA-256 {fw_sha} != pinned {FIRMWARE_SHA256}. '
+                 'Termux qemu-common changed: verify the new firmware '
+                 'boots, then update FIRMWARE_SHA256 here and '
+                 'FirmwareConfig.SHA256 in the app together.')
+    print(f'Firmware verified: {fw_out} sha256 ok '
+          f'({os.path.getsize(fw_out)} B, compresses to ~1.6 MB in APK)')
+
     json.dump({'packages': {n: {'version': p['Version'],
                                  'sha256': p['SHA256']}
                              for n, p in sorted(downloaded.items())},
@@ -290,7 +347,7 @@ def main():
               open(os.path.join(work, 'bundle-manifest.json'), 'w'),
               indent=1)
     print('Next: build the APK and device-test (docs/QEMU-PACKAGING.md). '
-          'Do NOT commit the .so files (git-ignored).')
+          'Do NOT commit the .so files or firmware (git-ignored).')
 
 if __name__ == '__main__':
     main()

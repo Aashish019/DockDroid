@@ -12,11 +12,30 @@ Without it, `id_ed25519` auth would fail at runtime. This adds several
 MB to the APK; switching to ECDSA keys would avoid the dependency if
 size ever matters more than key type.
 
-## Design: no key in the public image
+## Design: no secrets in the public image
 
-The published guest image contains **no SSH key at all**. A baked-in
-key would let anyone who downloads the image log into everyone else's
-VM (docker-group membership is effectively root inside the guest).
+The published guest image contains **no private keys and no
+passwords at all**:
+
+- No SSH user key, no root key, no TLS keys. A baked-in key would
+  let anyone who downloads the image log into everyone else's VM
+  (docker-group membership is effectively root inside the guest).
+- No SSH host keys (`/etc/ssh/ssh_host_*` deleted before
+  compressing; generated on first boot — see Host key below). A
+  baked-in host private key would be identical for every install.
+- No fixed or blank passwords. `docker` is key-only: its shadow
+  field is `*`, which is not a password and not blank — no password
+  can match it, but the account is unlocked so key auth works.
+  `root` is locked (`!`) with `PermitRootLogin no`, and
+  `PasswordAuthentication no` is set.
+
+`scripts/provision-alpine.sh` asserts all of this at the end
+(KEY-FREE-IMAGE-OK) and fails the build otherwise;
+`scripts/build-alpine-image.sh` re-checks after removing the
+build-time key. Verification on a built image: list `/etc/ssh/`,
+`~docker/.ssh/`, `/root/.ssh/`, grep the filesystem for
+`PRIVATE KEY`, and check `/etc/shadow` has no blank or `$hash`
+password fields.
 
 Instead, on every boot:
 
@@ -61,15 +80,20 @@ ship an image that fails that check.
 
 ## Host key
 
-Optionally pin the guest host key: copy the guest's
-`/etc/ssh/ssh_host_ed25519_key.pub` into a `known_hosts` file at
-`files/ssh/known_hosts` in standard format
-(`[127.0.0.1]:2222 ssh-ed25519 AAAA...`). If that file exists the app
-verifies strictly; if not, it falls back to trust-on-first-use, which
-is only acceptable because this is a loopback connection to our own
-VM. Note the host key is generated inside the guest image, so all
-installs of the same image share it until regenerated — regenerating
-host keys on first boot is a future hardening step.
+No host keys ship in the image. On first boot the
+`dockdroid-ssh-key` OpenRC service (ordered before sshd) runs
+`ssh-keygen -A` if `/etc/ssh/ssh_host_*_key` are missing, so each
+install gets its own host keys; later boots keep them.
+
+Because host keys therefore change per install and on a new image,
+the app does **not** strict-pin `known_hosts` (that would
+permanently break SSH after reinstall). Instead
+(`HostKeyPolicy`): accept-new / accept-changed and update
+`files/ssh/known_hosts` **only** for the loopback VM endpoint
+`127.0.0.1:2222` (QEMU hostfwd bound to loopback, our own guest),
+with a log warning on every acceptance. Any non-loopback host or
+unexpected port is rejected — the app has no such connection, and
+silently accepting host keys elsewhere would be a vulnerability.
 
 Never commit a private key. `.gitignore` already excludes `id_ed25519*`,
 `id_rsa*`, `*.pem`, and `known_hosts` as a safety net.

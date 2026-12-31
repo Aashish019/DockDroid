@@ -52,12 +52,24 @@ python3 scripts/fetch-termux-qemu.py
 6. Verifies the closure: every `DT_NEEDED` bundled or Android
    system (`libc/libm/libdl/liblog`), all AArch64, no Termux
    prefix left in dynamic entries.
+7. Downloads `qemu-common` (21 MB .deb, SHA-256 verified) and
+   extracts **only** `edk2-aarch64-code.fd` →
+   `app/src/main/assets/firmware/QEMU_EFI.fd` and
+   `edk2-licenses.txt` → `app/src/main/assets/licences/` (the other
+   ~350 MB of qemu-common data is not extracted). Firmware SHA-256
+   must match the pin in the script and `FirmwareConfig`; a changed
+   upstream file fails the fetch loudly.
+8. CI runs this script before `assembleDebug` (with a `.deb` cache)
+   and then verifies the APK contains
+   `lib/arm64-v8a/libqemu-system-aarch64.so`, key deps,
+   `assets/firmware/QEMU_EFI.fd` and the licence notices.
 
 ## Measured numbers (2026-12-31, QEMU 1:11.1.4)
 
 - Full apt dependency closure would be **96 packages / 64.7 MB** of
   `.deb`s, and `qemu-common` alone installs **350 MB** (firmware and
-  data for every architecture) — we take none of `qemu-common`.
+  data for every architecture) — we download its 21 MB .deb but
+  extract only the aarch64 edk2 firmware + licence texts.
 - ELF-closure route: **72 packages / 33.7 MB** of `.deb`s
   downloaded, **71 files / 70.9 MB** uncompressed in `jniLibs`
   (~23 MB zipped). QEMU itself is 31 MB; the rest is mostly
@@ -83,13 +95,14 @@ python3 scripts/fetch-termux-qemu.py
   `-nographic`, so the data dir should not be needed; if QEMU
   complains, ship a minimal data dir and pass `-L <dir>`.
   `HOME`/`TMPDIR` are redirected by the service.
-- **Firmware**: `qemu-common` contains `edk2-aarch64-code.fd`
-  (64 MB pflash image, sha256
-  `47765fe344818cbc464b1c14ae658fb4b854f5c2ceffa982411731eb4865594d`)
-  and `efi-virtio.rom`. The app downloads `QEMU_EFI.fd` and passes
-  `-bios`; whether `-bios` accepts the 64 MB pflash code image, or
-  a pflash code+vars pair is required, is unverified. Do not pin
-  that hash in `DownloadConfig` until it boots.
+- **Firmware**: resolved — the author proved on her phone that
+  `-bios edk2-aarch64-code.fd` boots Alpine. That exact file
+  (64 MiB, sha256
+  `47765fe344818cbc464b1c14ae658fb4b854f5c2ceffa982411731eb4865594d`,
+  ~1.6 MB gzip-compressed in the APK) is bundled as
+  `assets/firmware/QEMU_EFI.fd`, installed to
+  `files/vm/QEMU_EFI.fd` SHA-256-verified on first run, and passed
+  via `-bios`. No firmware download, no pflash vars file.
 - **Licences**: QEMU is GPL-2.0 (parts LGPL-2.1+); glib LGPL;
   pixman/libffi MIT; libslirp BSD-3; OpenSSL/GnuTLS etc. their own.
   Distributing an APK with these binaries triggers
@@ -116,8 +129,9 @@ adb shell run-as com.aashish.dockdroid \
 # (adjust lib path to the real nativeLibraryDir from step 2;
 #  expect "QEMU emulator version 11.1.4" or a linker error to report)
 
-# 4. In the app: setup checklist should show QEMU present.
-#    With guest image + firmware supplied, Start VM and watch Logs:
+# 4. In the app: setup checklist should show QEMU present and
+#    bundled firmware present. Tap setup (installs firmware,
+#    downloads guest image), then Start VM and watch Logs:
 #    serial console should reach the Alpine login prompt, status
 #    READY once Docker answers. Report any linker/SELinux error
 #    verbatim from Logs / logcat:

@@ -183,8 +183,13 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                 CheckRow("SSH key (generated in app, passed via fw_cfg)", state.setup.sshKeyPresent)
                 CheckRow("UEFI firmware (files/vm/QEMU_EFI.fd)", state.setup.firmwarePresent)
                 CheckRow(
-                    "Firmware download configured (URL + SHA-256 pinned)",
-                    state.setup.firmwareDownloadConfigured,
+                    "Bundled UEFI firmware in APK (edk2, installed on setup)",
+                    state.setup.bundledFirmwareAssetPresent,
+                )
+                Text(
+                    "QEMU is GPL-2.0; licence notice and source links " +
+                        "are in the APK at assets/licences/QEMU-LICENCE.txt.",
+                    style = MaterialTheme.typography.bodySmall,
                 )
 
                 state.provisionProgress?.let { progress ->
@@ -199,7 +204,7 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                         onClick = vm::provisionImage,
                         enabled = "provision" !in state.busyActions,
                     ) {
-                        Text("Download guest image + firmware")
+                        Text("Set up guest image + firmware")
                     }
                 }
                 if (!state.setup.sshKeyPresent) {
@@ -219,8 +224,9 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                                     "(no release URL/SHA-256 pinned). " +
                                     "See README and DownloadConfig."
                             else ->
-                                "QEMU ships in jniLibs; the guest image and " +
-                                    "firmware download on first run " +
+                                "QEMU ships in jniLibs and firmware is " +
+                                    "bundled in the APK; the guest image " +
+                                    "downloads on first run " +
                                     "(SHA-256 verified, resumable)."
                         },
                         style = MaterialTheme.typography.bodySmall,

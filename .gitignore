@@ -13,6 +13,11 @@ captures/
 app/src/main/jniLibs/**/*.so
 app/src/main/assets/*.qcow2
 app/src/main/assets/*.qcow2.xz
+# Bundled firmware + extracted edk2 licences: placed by
+# scripts/fetch-termux-qemu.py before assembleDebug (CI too).
+# 64 MiB binary — never commit / snapshot-push it.
+app/src/main/assets/firmware/
+app/src/main/assets/licences/edk2-licenses.txt
 *.qcow2
 *.qcow2.xz
 *.img

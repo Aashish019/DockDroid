@@ -81,9 +81,12 @@ Key design decisions:
   Ed25519 keypair on the phone and passes the public key to the guest
   via QEMU fw_cfg on every boot; a guest service installs it as
   `authorized_keys`. No hardcoded password anywhere. See `docs/SSH.md`.
-- **Guest image + firmware download on first run** (HTTPS, resumable,
-  SHA-256 verified, free-space checked, atomically installed). QEMU
-  itself is never downloaded — it stays in jniLibs.
+- **Guest image download on first run** (HTTPS, resumable, SHA-256
+  verified, free-space checked, atomically installed). QEMU itself is
+  never downloaded — it stays in jniLibs — and UEFI firmware
+  (edk2-aarch64-code.fd, proven on the author's phone with `-bios`)
+  is bundled in the APK and installed to `files/vm/QEMU_EFI.fd`
+  SHA-256 verified.
 - **Dynamic port forwards** use HMP `hostfwd_add`/`hostfwd_remove` through
   QMP's `human-monitor-command`, so they apply without rebooting the VM.
 - **Nothing fake is committed**: no placeholder binaries, no dummy qcow2,
@@ -134,8 +137,12 @@ Requirements: JDK 17, Android SDK (compileSdk 35), Gradle 8.9.
 The Gradle wrapper (8.9) is committed. Opening the project in Android
 Studio also works.
 
-This builds an APK **without** QEMU or the Alpine image. To get a VM that
-actually boots, supply both runtime pieces:
+CI runs `scripts/fetch-termux-qemu.py` before `assembleDebug`, so the
+CI APK artifact contains QEMU + bundled firmware (and the GPL licence
+notice in `assets/licences/`), verified by an APK-content check step.
+A local build without the fetch step still builds, but shows
+setup-incomplete. The Alpine guest image is never in the APK; it
+downloads on first run. To build a bootable APK locally:
 
 ### 1. QEMU binaries for Android arm64
 
@@ -145,17 +152,21 @@ Place these in `app/src/main/jniLibs/arm64-v8a/` (see that folder's README):
 libqemu-system-aarch64.so   libqemu-img.so   lib*.so (dependencies)
 ```
 
-You also need UEFI firmware for the aarch64 `virt` machine — without it
-QEMU cannot boot from the disk image. The app downloads `QEMU_EFI.fd`
-on first run (same verified flow as the guest image) to
-`files/vm/QEMU_EFI.fd` and passes `-bios` automatically. QEMU itself
-stays in jniLibs and is never downloaded.
+UEFI firmware for the aarch64 `virt` machine is bundled:
+`edk2-aarch64-code.fd` from Termux's qemu-common (proven on the
+author's phone: `-bios edk2-aarch64-code.fd` boots Alpine). The fetch
+script places it at `app/src/main/assets/firmware/QEMU_EFI.fd`
+(64 MiB, mostly padding, ~1.6 MB compressed in the APK); on first
+run the app installs it to `files/vm/QEMU_EFI.fd`, SHA-256 verified
+against the pin in `FirmwareConfig`, and passes `-bios`
+automatically. No firmware download. QEMU itself stays in jniLibs
+and is never downloaded.
 
 Chosen route (2026-12-31): reuse Termux's build — the same QEMU the
 author already runs in Termux on her phone.
 
 ```bash
-python3 scripts/fetch-termux-qemu.py   # populates jniLibs/arm64-v8a/
+python3 scripts/fetch-termux-qemu.py   # jniLibs + firmware + edk2 licences
 ```
 
 It downloads `qemu-system-aarch64-headless` + `qemu-utils` and their
@@ -168,27 +179,42 @@ stores the `.so` files uncompressed, so the APK grows by ~71 MB.
 Rationale, risks and device-test steps: `docs/QEMU-PACKAGING.md`.
 `scripts/build-qemu-android.sh` remains as the from-source
 cross-compile alternative (dependency builds not implemented).
-QEMU is GPL-2.0 — see `docs/LICENSING.md` before distributing an
-APK that contains it. Binaries are git-ignored; never commit them.
+QEMU is GPL-2.0 — the APK ships `assets/licences/QEMU-LICENCE.txt`
+with source links (a public CI artifact distributes GPL binaries);
+see `docs/LICENSING.md`. Binaries and firmware are git-ignored;
+never commit them.
 
 ### 2. Alpine + Docker guest image (downloaded on first run)
 
 The guest image is **not bundled in the APK**. On first run the app
-downloads `alpine-docker-aarch64.qcow2.xz` and `QEMU_EFI.fd` over
-HTTPS with resume (HTTP Range), verifies SHA-256 against hashes pinned
-in `DownloadConfig.kt`, checks free space (download + extracted 10 GB
+downloads `alpine-docker-aarch64.qcow2.xz` over HTTPS with resume
+(HTTP Range), verifies SHA-256 against the hash pinned in
+`DownloadConfig.kt`, checks free space (download + extracted 10 GB
 image + headroom) before and during the download, and installs
 atomically — a hash mismatch deletes the download, never boots it.
-Until a release is published, `DownloadConfig` URLs/hashes are
-deliberately null and the setup checklist says "download not
-configured" instead of fetching anything unverified. (A bundled
+(Firmware is bundled, not downloaded — see above. A bundled
 `app/src/main/assets/alpine-docker-aarch64.qcow2.xz` is still honoured
 for development builds.)
 
-To publish: build the image, upload `alpine-docker-aarch64.qcow2.xz`
-and `QEMU_EFI.fd` as release assets (e.g. GitHub Releases on this
-repo), then pin their URLs, SHA-256 hashes and sizes in
-`DownloadConfig.kt`.
+**guest-v1 image (built + boot-verified 2026-12-31):**
+`alpine-docker-aarch64.qcow2.xz`, 171,899,876 bytes, SHA-256
+`917c816aeb6f6224daab8ee982151633316902eff1fd778458be12cc74f54c57`,
+pinned in `DownloadConfig.kt` to
+`https://github.com/Aashish019/DockDroid/releases/download/guest-v1/alpine-docker-aarch64.qcow2.xz`.
+Alpine 3.25.1 aarch64, Docker 29.10.2, Compose v5.8.1; verified by
+booting a copy with `-bios edk2-aarch64-code.fd -cpu cortex-a72
+-smp 2`: SSH as `docker` via fw_cfg key, host keys generated on
+first boot, `docker info` OK, container run OK. No private keys,
+no host keys, no passwords in the image (docker `*` key-only, root
+locked). Guest DNS/pulls could not be tested in the sandbox
+(egress-restricted); the author's phone reference proved pulls.
+
+Publishing (author, one-time — the Muse GitHub App has no
+release-asset upload tool): GitHub repo → Releases → Draft a new
+release → tag `guest-v1` → attach the exact
+`alpine-docker-aarch64.qcow2.xz` file above (hash must match) →
+Publish. Until then the pinned URL 404s and first-run download
+fails loudly; it never fetches anything unverified.
 
 `scripts/build-alpine-image.sh` + `scripts/provision-alpine.sh`
 describe the build: Alpine aarch64 generic image (pinned to **v3.25**,

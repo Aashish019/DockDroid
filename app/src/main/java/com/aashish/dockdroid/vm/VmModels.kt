@@ -85,7 +85,12 @@ data class SetupCheck(
     val firmwarePresent: Boolean = false,
     /** True once a release URL+SHA-256 is pinned in DownloadConfig. */
     val imageDownloadConfigured: Boolean = false,
-    val firmwareDownloadConfigured: Boolean = false,
+    /**
+     * True when the APK bundles firmware/QEMU_EFI.fd (placed by
+     * scripts/fetch-termux-qemu.py before assembleDebug). Firmware is
+     * bundled, not downloaded — see FirmwareConfig.
+     */
+    val bundledFirmwareAssetPresent: Boolean = false,
 ) {
     /**
      * Everything QEMU needs to boot: binary, disk, and UEFI firmware
@@ -95,11 +100,11 @@ data class SetupCheck(
     val canStart: Boolean
         get() = qemuBinaryPresent && diskImagePresent && firmwarePresent
 
-    /** First-run download/extraction can supply the missing pieces. */
+    /** First-run provisioning can supply the missing pieces. */
     val canProvision: Boolean
         get() = (!diskImagePresent &&
             (bundledImageAssetPresent || imageDownloadConfigured)) ||
-            (!firmwarePresent && firmwareDownloadConfigured)
+            (!firmwarePresent && bundledFirmwareAssetPresent)
 }
 
 data class VmStats(

@@ -1,8 +1,10 @@
 package com.aashish.dockdroid.vm
 
+import android.util.Log
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -109,18 +111,39 @@ class DockerController(
         }
         val jsch = JSch()
         jsch.addIdentity(paths.sshPrivateKey.absolutePath)
+        // Host keys are generated in the guest on first boot (none are
+        // baked into the public image), so they change per install /
+        // new image. known_hosts is therefore accept-new/update for
+        // the loopback VM endpoint only — see HostKeyPolicy. JSch
+        // prompts via UserInfo on new/changed keys with "ask" and
+        // writes the accepted key back to the known_hosts file.
+        paths.sshKnownHosts.parentFile?.mkdirs()
+        jsch.setKnownHosts(paths.sshKnownHosts.absolutePath)
         val session = jsch.getSession(config.sshUser, "127.0.0.1", config.sshHostPort)
-        val props = Properties()
-        if (paths.sshKnownHosts.exists()) {
-            // Pinned host key from first boot: verify strictly.
-            jsch.setKnownHosts(paths.sshKnownHosts.absolutePath)
-            props["StrictHostKeyChecking"] = "yes"
-        } else {
-            // Trust-on-first-use. Acceptable only because this is a loopback
-            // connection to our own VM; the guest host key should be baked
-            // into the image and pinned here. See docs/SSH.md.
-            props["StrictHostKeyChecking"] = "no"
+        session.userInfo = object : UserInfo {
+            override fun getPassphrase(): String? = null
+            override fun getPassword(): String? = null
+            override fun promptPassword(message: String?): Boolean = false
+            override fun promptPassphrase(message: String?): Boolean = false
+            override fun promptYesNo(message: String?): Boolean {
+                val decision = HostKeyPolicy.decide(
+                    host = session.host,
+                    port = session.port,
+                    expectedSshHostPort = config.sshHostPort,
+                )
+                Log.w(
+                    "DockDroid",
+                    HostKeyPolicy.logMessage(session.host, session.port, decision),
+                )
+                return decision ==
+                    HostKeyPolicy.Decision.ACCEPT_AND_UPDATE_KNOWN_HOSTS
+            }
+            override fun showMessage(message: String?) {
+                Log.w("DockDroid", "SSH: $message")
+            }
         }
+        val props = Properties()
+        props["StrictHostKeyChecking"] = "ask"
         props["PreferredAuthentications"] = "publickey"
         session.setConfig(props)
         // JSch read timeout must cover the whole slow command, not just
