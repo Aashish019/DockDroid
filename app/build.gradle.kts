@@ -50,6 +50,15 @@ android {
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            // BouncyCastle (bcprov-jdk18on) is a signed multi-release jar;
+            // its signature/OSGi/multi-release metadata collides during
+            // APK resource merging and is not needed at runtime.
+            excludes += "/META-INF/*.SF"
+            excludes += "/META-INF/*.DSA"
+            excludes += "/META-INF/*.RSA"
+            excludes += "/META-INF/versions/**"
+            excludes += "/META-INF/OSGI-INF/**"
+            excludes += "OSGI-INF/**"
         }
     }
     androidResources {
