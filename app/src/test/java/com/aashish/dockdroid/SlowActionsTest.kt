@@ -21,6 +21,9 @@ class SlowActionsTest {
         assertTrue(DockerTimeouts.START_MS > 97_000)
         assertTrue(DockerTimeouts.STOP_MS > 97_000)
         assertTrue(DockerTimeouts.RESTART_MS > DockerTimeouts.START_MS)
+        // docker rmi layer deletion gets the same slow-guest
+        // headroom as docker rm -f.
+        assertTrue(DockerTimeouts.IMAGE_REMOVE_MS >= 120_000)
         assertTrue(DockerTimeouts.DEPLOY_MS >= 300_000)
         assertTrue(DockerTimeouts.COMPOSE_UP_MS >= 300_000)
         assertTrue(DockerTimeouts.SSH_CONNECT_MS < DockerTimeouts.LIST_MS)

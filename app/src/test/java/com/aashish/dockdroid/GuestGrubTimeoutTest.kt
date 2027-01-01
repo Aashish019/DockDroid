@@ -119,6 +119,27 @@ class GuestGrubTimeoutTest {
         }
     }
 
+    @Test
+    fun `heal trims limine timeout in alpine tiny layout`() {
+        // guest-v1 verified 2027-01-01: Limine, ESP at /boot,
+        // stock `timeout: 10` — no GRUB config exists.
+        val root = Files.createTempDirectory("dockdroid-limine").toFile()
+        try {
+            val cfg = File(root, "boot/limine/limine.conf")
+            cfg.parentFile!!.mkdirs()
+            cfg.writeText(
+                "timeout: 10\nserial: yes\n\n/Alpine Linux\n" +
+                    "    protocol: efi\n    path: boot():/vmlinuz-virt\n"
+            )
+            assertEquals(GuestGrubTimeout.Outcome.HEALED, runHeal(root))
+            assertTrue(cfg.readText().contains("timeout: 1\n"))
+            assertTrue(cfg.readText().contains("path: boot():/vmlinuz-virt"))
+            assertEquals(GuestGrubTimeout.Outcome.OK, runHeal(root))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun runHeal(root: File): GuestGrubTimeout.Outcome {
         val proc = ProcessBuilder(
             "sh", "-c",

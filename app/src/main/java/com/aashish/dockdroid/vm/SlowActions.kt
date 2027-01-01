@@ -63,6 +63,9 @@ object DockerTimeouts {
     /** `docker rm -f` — force-remove, incl. stopping if running. */
     const val REMOVE_MS = 180_000
 
+    /** `docker rmi` — layer deletion on the emulated guest disk. */
+    const val IMAGE_REMOVE_MS = 180_000
+
     /** `docker run -d` deploy, possibly pulling the image first. */
     const val DEPLOY_MS = 600_000
 

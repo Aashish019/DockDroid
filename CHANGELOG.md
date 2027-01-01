@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (v2.1-speed branch)
+
+- **Image delete**: Images list in Containers tab, delete with
+  confirmation (`docker rmi`, not forced; in-use images explain
+  which container blocks it).
+- **guest-v2 image built** (not yet published; app still
+  downloads guest-v1): crun default runtime, daemon tuning,
+  AllowTcpForwarding/DNS baked in, Limine timeout 1 s,
+  rc_parallel with fw_cfg wait fix, pre-pulled
+  `nginx:alpine` + `hello-world`. See docs/GUEST-V2.md.
+- **Direct kernel boot assets** extracted + pinned, downloaded
+  at setup once guest-v2 is enabled; still off by default
+  (sandbox 63 s vs 79 s to SSH; phone measurement pending).
+- Bootloader heal now handles **Limine** (the image's actual
+  bootloader, stock timeout 10 s), not just GRUB.
+
 ## v2.0.0 — 2027-01-01
 
 Compose deploy, snapshot/resume, terminal, port-forward fixes.

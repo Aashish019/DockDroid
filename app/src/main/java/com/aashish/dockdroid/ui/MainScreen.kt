@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aashish.dockdroid.vm.ComposeDeploy
 import com.aashish.dockdroid.vm.DockerContainer
+import com.aashish.dockdroid.vm.DockerImage
 import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.LogText
 import com.aashish.dockdroid.vm.StatusLightColour
@@ -374,6 +375,7 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     var showCompose by remember { mutableStateOf(false) }
     var logsFor by remember { mutableStateOf<DockerContainer?>(null) }
     var deleteFor by remember { mutableStateOf<DockerContainer?>(null) }
+    var deleteImageFor by remember { mutableStateOf<DockerImage?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val mutatingBusy = state.containerActionBusy
@@ -482,6 +484,71 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
                     }
                 }
             }
+
+            // Images (docker images) with delete (docker rmi).
+            // Inside the same LazyColumn so long container/image
+            // lists scroll together instead of pushing each other
+            // off screen.
+            item {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Images",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    TextButton(
+                        onClick = vm::refreshImages,
+                        enabled = state.status == VmStatus.READY &&
+                            !state.imagesLoading && !mutatingBusy,
+                    ) { Text("Refresh list") }
+                    if (state.imagesLoading) CircularProgressIndicator()
+                }
+            }
+            if (state.images.isEmpty()) {
+                item {
+                    Text(
+                        "No images listed yet — tap Refresh list. " +
+                            "Deleting an image frees guest disk; an " +
+                            "image still used by a container (even " +
+                            "stopped) cannot be deleted until that " +
+                            "container is deleted.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            } else {
+                items(state.images, key = { "image:${it.key}" }) { image ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(
+                            Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                image.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                listOf(
+                                    image.size,
+                                    image.createdSince,
+                                    "id ${image.id.removePrefix("sha256:").take(12)}",
+                                ).filter { it.isNotBlank() }
+                                    .joinToString(" · ")
+                            )
+                            val thisBusy =
+                                "image:${image.key}" in state.busyActions
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (thisBusy) CircularProgressIndicator()
+                                TextButton(
+                                    onClick = { deleteImageFor = image },
+                                    enabled = !mutatingBusy,
+                                ) { Text("Delete image") }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -520,8 +587,10 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
                         "This removes the container (docker rm -f). "
                     }) +
                         "Its writable layer is lost; the image " +
-                        "(${container.image}) is kept. A compose " +
-                        "container comes back on the next compose up."
+                        "(${container.image}) is kept — delete it " +
+                        "from the Images list below if you want the " +
+                        "disk back. A compose container comes back " +
+                        "on the next compose up."
                 )
             },
             confirmButton = {
@@ -534,6 +603,46 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
             },
             dismissButton = {
                 TextButton(onClick = { deleteFor = null }) { Text("Cancel") }
+            },
+        )
+    }
+    deleteImageFor?.let { image ->
+        AlertDialog(
+            onDismissRequest = { deleteImageFor = null },
+            title = { Text("Delete image ${image.displayName}?") },
+            text = {
+                Text(
+                    "This runs docker rmi ${image.ref} in the guest" +
+                        (if (image.size.isNotBlank()) {
+                            " and frees about ${image.size} of guest disk"
+                        } else "") +
+                        ". It is not forced: if any container — " +
+                        "running or stopped — still uses this image, " +
+                        "Docker refuses and nothing is deleted; " +
+                        "delete that container first. " +
+                        (if (image.isDangling) {
+                            "This image is untagged, so it is deleted by id. "
+                        } else {
+                            "If the image has other tags, this removes " +
+                                "this tag; the layers are freed when the " +
+                                "last tag and container are gone. "
+                        }) +
+                        "Using it again means pulling it again, which " +
+                        "is slow under emulation."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteImageFor = null
+                        vm.deleteImage(image)
+                    },
+                ) { Text("Delete image") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteImageFor = null }) {
+                    Text("Cancel")
+                }
             },
         )
     }

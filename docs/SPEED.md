@@ -64,13 +64,19 @@ Implemented:
   Honest caveat: splash-time is documented as applying with
   `menu=on`, and edk2 may ignore both — this guarantees no
   firmware prompt wait if honoured, and may save nothing.
-- GRUB menu timeout trimmed to 1 s (provision script for new
-  images; runtime heal at READY for existing images,
-  `GuestGrubTimeout` — in-place sed only, never regenerates
-  grub.cfg). 1 s not 0 keeps a menu-interrupt recovery window.
-  Saves the countdown's real-time seconds per cold boot.
-- Guest: `rc_parallel="YES"` in provision script (guest-v2 image;
-  saving unmeasured).
+- Bootloader menu timeout trimmed to 1 s. The guest image
+  actually boots via **Limine** (ESP at `/boot`,
+  `/boot/limine/limine.conf`, stock `timeout: 10` — verified
+  2027-01-01; there is no GRUB config, which is why the heal
+  reported NOT_FOUND on the phone). Provision script and the
+  runtime heal (`GuestGrubTimeout`, in-place sed only) now
+  handle Limine and GRUB. 1 s not 0 keeps a menu-interrupt
+  recovery window. Saves ~9 real-time seconds per cold boot.
+- Guest: `rc_parallel="YES"` in guest-v2, with the ssh-key
+  installer fixed to modprobe/wait for fw_cfg (parallel boot
+  otherwise races module loading and SSH key install fails —
+  verified). Sandbox boot to SSH+Docker 79 s vs 145 s for
+  guest-v1 first boot (host cache differs; relative only).
 
 Stage-cost estimate (unmeasured): the edk2 firmware stage
 under TCG is likely tens of seconds of the ~330 s, GRUB itself
@@ -83,12 +89,14 @@ kernel → READY) on the phone before optimising further.
 Prepared, not enabled:
 
 - **Direct kernel boot** (`-kernel/-initrd/-append`, skipping
-  edk2): code path behind `VmConfig.directKernelBoot` (default
-  off, falls back to edk2 if assets missing). Only saves the
-  firmware stage — seconds to tens of seconds of ~330 s
-  (**estimate**) — and needs kernel+initramfs matching the guest
-  image as separate guest-v2 Release assets plus correct `root=`.
-  The proven `-bios` path stays default until measured on phone.
+  edk2+Limine): code path behind `VmConfig.directKernelBoot`
+  (default off, falls back to edk2 if assets missing).
+  Kernel/initramfs extracted from guest-v2, cmdline from
+  limine.conf (`root=LABEL=/ ...`), assets pinned in
+  DownloadConfig and downloaded at setup once guest-v2 is
+  published/enabled. Sandbox measured: SSH 63 s direct vs
+  79 s edk2 (~16 s saving, relative only). The proven
+  `-bios` path stays default until measured on phone.
 
 Evaluated, not done:
 
@@ -114,9 +122,9 @@ guest disk, so redeploying the same image is the cached time.
 - **Pre-pulled images in guest-v2 (biggest deploy win).**
   `PREPULL_IMAGES="nginx:alpine hello-world"` at provision time
   bakes layers into the image; first deploy then skips the pull
-  entirely. Cost: guest image grows by the layers
-  (nginx:alpine ~20 MB in qcow2, estimate). Implemented as a
-  provision-script option; needs a guest-v2 image build+release.
+  entirely. Cost: guest download grows 171.9 MB → 278.7 MB.
+  **Built into guest-v2** (2027-01-01, sandbox-verified);
+  awaiting author publish + phone test — docs/GUEST-V2.md.
 - Compose pulls run in parallel by default in Docker Compose.
 - Prefer alpine/small variants (`nginx:alpine`, not `nginx`):
   fewer bytes to pull and unpack under emulation.
@@ -142,11 +150,11 @@ daemons) beats tuning how guest code executes.
 |---|--------|----------------------|--------|
 | 1 | Snapshot resume | ~330 s → <60 s (**measured**) | Done, phone-verified |
 | 2 | AVF/pKVM backend (Pixel 8+ class) | near-native, 10-50x | Future: needs device with non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` grants via adb; Podroid proves the route [1]. Author device support unknown — check `android.software.virtualization_framework` feature |
-| 3 | Pre-pulled images in guest-v2 | first deploy skips pull entirely | Provision option ready; needs guest-v2 build |
-| 4 | crun instead of runc | container start ~2x on native [2][3]; under TCG seconds per start (est.) | Provision installs crun + default-runtime (guest-v2); runtime heal cannot apk-install |
-| 5 | Direct kernel boot | skips edk2+GRUB: tens of seconds (est.) | Code path ready, off; needs guest-v2 kernel/initrd assets |
+| 3 | Pre-pulled images in guest-v2 | first deploy skips pull entirely | **Built** (guest-v2, sandbox-verified); awaiting publish + phone test |
+| 4 | crun instead of runc | container start ~2x on native [2][3]; under TCG seconds per start (est.) | **In guest-v2** (crun 1.31 default runtime, sandbox-verified); runtime heal cannot apk-install |
+| 5 | Direct kernel boot | skips edk2+Limine: sandbox 63 s vs 79 s to SSH (measured, relative) | Assets extracted + pinned, off by default; enable after phone measurement |
 | 6 | daemon.json tuning | multi-layer pull overlap; bounded logs | **Implemented**: heal writes if absent (applies next boot, no dockerd restart); provision bakes full config |
-| 7 | GRUB timeout 1 s + ESP search | seconds per cold boot | **Implemented**: heal now searches Alpine cloud layouts and temp-mounts an unmounted vfat ESP (phone heal had reported NOT_FOUND) |
+| 7 | Limine timeout 10→1 s (+GRUB/ESP search) | ~9 s per cold boot | **Implemented + in guest-v2**: image boots via Limine, not GRUB (why phone heal said NOT_FOUND); heal handles both |
 | 8 | Host networking deploy | 30 s vs 50 s at old CPU (measured once) | Option exists; re-measure at cortex-a72 |
 | 9 | 1536 MB guest RAM | faster snapshot load/save, less paging; maybe slower Docker | Measure (protocol below) |
 | 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | Not implemented: unproven on arm `virt` + `-nographic` serial; a missing default device could break console/boot. Test in sandbox QEMU first |

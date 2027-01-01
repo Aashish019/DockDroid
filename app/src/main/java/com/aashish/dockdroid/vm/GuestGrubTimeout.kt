@@ -58,6 +58,16 @@ object GuestGrubTimeout {
             "$root/efi/grub/grub.cfg",
         ).joinToString(" ")
         val defaults = "$root/etc/default/grub"
+        // The Alpine tiny/cloud aarch64 image actually boots via
+        // Limine, not GRUB: ESP mounted at /boot with
+        // /boot/limine/limine.conf `timeout: 10` stock (verified
+        // in guest-v1 2027-01-01 — this is why the phone heal
+        // reported NOT_FOUND). Heal that too, same 1 s target.
+        val limineCfgs = listOf(
+            "$root/boot/limine/limine.conf",
+            "$root/boot/efi/limine/limine.conf",
+            "$root/efi/limine/limine.conf",
+        ).joinToString(" ")
         val espMount = if (root.isEmpty()) {
             "if [ \"\$found\" = 0 ]; then " +
             "for dev in /dev/vda1 /dev/sda1; do " +
@@ -71,6 +81,11 @@ object GuestGrubTimeout {
             "if grep -qs '^set timeout=' \"\$f\" && " +
             "grep -s '^set timeout=' \"\$f\" | grep -qvs '^set timeout=$TIMEOUT_SECONDS\$'; then " +
             "${sudo}sed -i 's/^set timeout=.*/set timeout=$TIMEOUT_SECONDS/' \"\$f\" && changed=1; fi; done; " +
+            "for f in \"\$mnt\"/limine/limine.conf; do " +
+            "[ -f \"\$f\" ] || continue; found=1; " +
+            "if grep -qs '^timeout:' \"\$f\" && " +
+            "grep -s '^timeout:' \"\$f\" | grep -qvs '^timeout: $TIMEOUT_SECONDS\$'; then " +
+            "${sudo}sed -i 's/^timeout:.*/timeout: $TIMEOUT_SECONDS/' \"\$f\" && changed=1; fi; done; " +
             "${sudo}umount \"\$mnt\" 2>/dev/null; fi; rmdir \"\$mnt\" 2>/dev/null; " +
             "[ \"\$found\" = 1 ] && break; done; fi; "
         } else ""
@@ -87,7 +102,14 @@ object GuestGrubTimeout {
             "grep -s '^#\\?GRUB_TIMEOUT=' $defaults | " +
             "grep -qvs '^GRUB_TIMEOUT=$TIMEOUT_SECONDS\$'; then " +
             "${sudo}sed -i 's/^#\\?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=$TIMEOUT_SECONDS/' " +
-            "$defaults && changed=1; fi; fi; " + espMount +
+            "$defaults && changed=1; fi; fi; " +
+            "for f in $limineCfgs; do " +
+            "[ -f \"\$f\" ] || continue; found=1; " +
+            "if grep -qs '^timeout:' \"\$f\" && " +
+            "grep -s '^timeout:' \"\$f\" | " +
+            "grep -qvs '^timeout: $TIMEOUT_SECONDS\$'; then " +
+            "${sudo}sed -i 's/^timeout:.*/timeout: $TIMEOUT_SECONDS/' " +
+            "\"\$f\" && changed=1; fi; done; " + espMount +
             "if [ \"\$changed\" = 1 ]; then echo GRUB-TIMEOUT-HEALED; " +
             "elif [ \"\$found\" = 1 ]; then echo GRUB-TIMEOUT-OK; " +
             "else echo GRUB-TIMEOUT-NOT-FOUND; fi"

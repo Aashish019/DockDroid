@@ -188,13 +188,24 @@ if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
   ssh-keygen -A
 fi
 FW_CFG_DIR=/sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey
+# With rc_parallel="YES" this service can run before the
+# qemu_fw_cfg module is loaded (verified 2027-01-01: parallel
+# boot left authorized_keys absent and SSH unusable). Load the
+# module explicitly and wait briefly for the sysfs entry.
+modprobe qemu_fw_cfg 2>/dev/null || true
 KEY=""
-for candidate in "$FW_CFG_DIR/raw" "$FW_CFG_DIR" \
-    /sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey/raw; do
-  if [ -f "$candidate" ]; then
-    KEY="$(tr -d '\000' < "$candidate" | head -n 1)"
-    [ -n "$KEY" ] && break
-  fi
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+  for candidate in "$FW_CFG_DIR/raw" "$FW_CFG_DIR" \
+      /sys/firmware/qemu_fw_cfg/by_name/opt/dockdroid/ssh_pubkey/raw; do
+    if [ -f "$candidate" ]; then
+      KEY="$(tr -d '\000' < "$candidate" | head -n 1)"
+      [ -n "$KEY" ] && break
+    fi
+  done
+  [ -n "$KEY" ] && break
+  attempt=$((attempt + 1))
+  sleep 1
 done
 SSH_DIR=/home/docker/.ssh
 mkdir -p "$SSH_DIR"
@@ -225,6 +236,8 @@ cat > /etc/init.d/dockdroid-ssh-key <<'EOS'
 #!/sbin/openrc-run
 description="Install DockDroid app SSH key from QEMU fw_cfg"
 depend() {
+    need localmount
+    after modules
     before sshd
 }
 start() {
@@ -282,6 +295,16 @@ if [ "$GRUB_FOUND" = 1 ]; then
 else
   echo "WARNING: no GRUB config found; menu timeout left as-is" >&2
 fi
+# The Alpine tiny/cloud aarch64 image actually boots via Limine
+# (ESP mounted at /boot, /boot/limine/limine.conf, timeout: 10
+# stock — verified in guest-v1 2027-01-01; the GRUB heal on the
+# author's phone reported NOT_FOUND for this reason). Trim it
+# the same way: in-place sed, 1s not 0.
+for f in /boot/limine/limine.conf /boot/efi/limine/limine.conf /efi/limine/limine.conf; do
+  [ -f "$f" ] || continue
+  sed -i 's/^timeout:.*/timeout: 1/' "$f"
+  echo "Limine menu timeout set to 1s ($f)"
+done
 
 # --- Services ------------------------------------------------------------------
 # networking must also be in boot: the tiny cloud image only enables
@@ -400,7 +423,7 @@ DOCKER_SHADOW="$(awk -F: '$1 == "docker" {print $2}' /etc/shadow)"
 }
 ROOT_SHADOW="$(awk -F: '$1 == "root" {print $2}' /etc/shadow)"
 case "$ROOT_SHADOW" in
-  '!'|'*'|'!!') ;;
+  '!'|'*'|'!!'|'!*') ;;
   *) echo "ERROR: root shadow field '$ROOT_SHADOW' is not locked" >&2; FAIL=1 ;;
 esac
 grep -q '^PermitRootLogin no' /etc/ssh/sshd_config || {

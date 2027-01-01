@@ -48,7 +48,13 @@ data class VmConfig(
      * docs/SPEED.md.
      */
     val directKernelBoot: Boolean = false,
-    val kernelAppend: String = "console=ttyAMA0",
+    // Cmdline from the guest image's limine.conf (verified
+    // 2027-01-01), minus initrd= (QEMU -initrd supplies it)
+    // and the cloud serial autodetect. root=LABEL=/ matches
+    // the Alpine tiny image rootfs label.
+    val kernelAppend: String =
+        "root=LABEL=/ modules=sd-mod,usb-storage,ext4," +
+            "gpio_pl061,ena,gve,mana console=ttyAMA0,115200n8",
 ) {
     companion object {
         val DEFAULT = VmConfig()
@@ -214,6 +220,39 @@ data class DockerContainer(
     val isRunning: Boolean get() = state.equals("running", ignoreCase = true)
 }
 
+/**
+ * One row of `docker images`. [repository]/[tag] are "<none>" for
+ * a dangling (untagged) image; such an image can only be deleted
+ * by [id]. A tagged image is deleted by "repository:tag", which
+ * removes that tag — layers are freed once no tag and no
+ * container references them (Docker's own semantics).
+ */
+data class DockerImage(
+    val id: String,
+    val repository: String,
+    val tag: String,
+    val size: String,
+    val createdSince: String,
+) {
+    val isDangling: Boolean
+        get() = repository.isBlank() || tag.isBlank() ||
+            repository == "<none>" || tag == "<none>"
+
+    /** Reference passed to `docker rmi` (validated in DockerController). */
+    val ref: String get() = if (isDangling) id else "$repository:$tag"
+
+    /** Human label for cards/dialogs; dangling images have no name. */
+    val displayName: String
+        get() = if (isDangling) {
+            "untagged image ${id.removePrefix("sha256:").take(12)}"
+        } else {
+            "$repository:$tag"
+        }
+
+    /** Unique per row: one image id can carry several tags. */
+    val key: String get() = "$id|$repository|$tag"
+}
+
 data class VmUiState(
     val status: VmStatus = VmStatus.STOPPED,
     val message: String = "VM is stopped.",
@@ -221,6 +260,9 @@ data class VmUiState(
     val stats: VmStats = VmStats(),
     val containers: List<DockerContainer> = emptyList(),
     val containersLoading: Boolean = false,
+    /** Images in the guest (`docker images`), for image delete. */
+    val images: List<DockerImage> = emptyList(),
+    val imagesLoading: Boolean = false,
     /** Compose projects under ~/compose in the guest (for compose down). */
     val composeProjects: List<String> = emptyList(),
     /** A savevm snapshot marker exists (resume offered when stopped). */
@@ -233,17 +275,19 @@ data class VmUiState(
     val logTail: String = "",
     /**
      * In-flight slow actions by key (e.g. "container:<id>",
-     * "deploy", "refresh", "logs:<id>", "port:add"). Container actions
-     * take tens of seconds to minutes under TCG (cached hello-world:
-     * 50s on the author's phone), so the UI shows progress + elapsed
-     * time and disables buttons to block double taps.
+     * "image:<key>", "deploy", "refresh", "logs:<id>", "port:add").
+     * Container actions take tens of seconds to minutes under TCG
+     * (cached hello-world: 50s on the author's phone), so the UI
+     * shows progress + elapsed time and disables buttons to block
+     * double taps.
      */
     val busyActions: Map<String, BusyAction> = emptyMap(),
 ) {
-    /** Any mutating container action/deploy currently running. */
+    /** Any mutating container/image action or deploy running. */
     val containerActionBusy: Boolean
         get() = busyActions.keys.any {
-            it.startsWith("container:") || it == "deploy"
+            it.startsWith("container:") || it.startsWith("image:") ||
+                it == "deploy"
         }
     val isRunning: Boolean
         get() = status == VmStatus.RUNNING || status == VmStatus.READY ||

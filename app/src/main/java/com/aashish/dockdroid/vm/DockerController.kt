@@ -345,13 +345,45 @@ class DockerController(
      * Delete a container (`docker rm -f`): force-removes even a
      * running container. The UI confirms first, naming the
      * container and warning when it is running. The image is NOT
-     * removed (image delete is deferred — see README).
+     * removed; delete it separately from the Images list
+     * ([removeImage]) once no container uses it.
      */
     suspend fun removeContainer(idOrName: String): SshResult =
         exec(
             buildRemoveCommand(idOrName),
             timeoutMs = DockerTimeouts.REMOVE_MS,
             operation = "docker rm -f $idOrName",
+        )
+
+    suspend fun listImages(): List<DockerImage> {
+        // Default `docker images` (no -a): tagged + dangling final
+        // images, not intermediate build layers, which should not
+        // be offered for deletion. One JSON object per line.
+        val result = exec(
+            "docker images --format '{{json .}}'",
+            timeoutMs = DockerTimeouts.LIST_MS,
+            operation = "docker images (list images)",
+        )
+        if (!result.ok) {
+            throw SshException("docker images failed: ${result.stderr.trim()}")
+        }
+        return parseDockerImagesJsonLines(result.stdout)
+    }
+
+    /**
+     * Delete an image (`docker rmi <ref>`, deliberately NO `-f`):
+     * Docker refuses while any container — running or stopped —
+     * uses the image, and that refusal is surfaced to the user
+     * via [imageDeleteErrorMessage] instead of being forced past.
+     * The UI confirms first. [ref] is a "repository:tag" for a
+     * tagged image (removes that tag) or an image id for a
+     * dangling one; see DockerImage.ref.
+     */
+    suspend fun removeImage(ref: String): SshResult =
+        exec(
+            buildRemoveImageCommand(ref),
+            timeoutMs = DockerTimeouts.IMAGE_REMOVE_MS,
+            operation = "docker rmi $ref",
         )
 
     /**
@@ -764,6 +796,81 @@ class DockerController(
         fun buildRemoveCommand(idOrName: String): String =
             "docker rm -f ${shellQuote(validatedContainerRef(idOrName))}"
 
+        // Image id as printed by `docker images` (short or full,
+        // optionally sha256:-prefixed), or a repository[:tag]
+        // reference. Repository components may carry uppercase in
+        // a local tag, so this is wider than IMAGE_REF (deploy);
+        // the charset whitelist + shellQuote still rule out shell
+        // injection, and the leading-alphanumeric requirement rules
+        // out option injection (e.g. "-f") into `docker rmi`.
+        private val IMAGE_ID_REF = Regex("^(sha256:)?[a-f0-9]{12,64}$")
+        private val IMAGE_DELETE_REF = Regex(
+            "^([a-zA-Z0-9.-]+(:[0-9]{1,5})?/)?" +
+                "[a-zA-Z0-9]+([._/-][a-zA-Z0-9]+)*" +
+                "(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?" +
+                "(@sha256:[a-f0-9]{64})?$"
+        )
+
+        fun validatedImageDeleteRef(value: String): String {
+            require(
+                IMAGE_ID_REF.matches(value) ||
+                    IMAGE_DELETE_REF.matches(value)
+            ) { "Invalid image reference: $value" }
+            return value
+        }
+
+        /** `docker rmi <ref>` command (no -f). Pure, unit-tested. */
+        fun buildRemoveImageCommand(ref: String): String =
+            "docker rmi ${shellQuote(validatedImageDeleteRef(ref))}"
+
+        // "container abc123 is using its referenced image ..." and
+        // "image is being used by [running|stopped] container abc".
+        private val IN_USE_CONTAINER = Regex(
+            "(?:container ([a-zA-Z0-9][a-zA-Z0-9_.-]*) is using" +
+                "|being used by (?:running |stopped )?container " +
+                "([a-zA-Z0-9][a-zA-Z0-9_.-]*))"
+        )
+
+        /**
+         * Turn a failed `docker rmi` stderr into a clear, actionable
+         * message. The common case is the image still being used by
+         * a container (running or stopped): Docker's raw "conflict:
+         * unable to remove repository reference ... (must force)"
+         * does not say what to do, so name the blocking container
+         * when Docker reports it and tell the user to delete that
+         * container first. The raw Docker text is kept at the end
+         * for exactness. Pure, unit-tested.
+         */
+        fun imageDeleteErrorMessage(ref: String, stderr: String): String {
+            val raw = stderr.trim()
+            val lower = raw.lowercase()
+            return when {
+                "no such image" in lower ->
+                    "Image $ref no longer exists in the guest " +
+                        "(already deleted?). Refresh the Images list.\n$raw"
+                "referenced in multiple repositories" in lower ||
+                    "multiple tags" in lower ->
+                    "Cannot delete image $ref by id: it has multiple " +
+                        "tags. Delete each tag from the Images list " +
+                        "instead.\n$raw"
+                "is using its referenced image" in lower ||
+                    "image is being used" in lower ||
+                    ("conflict" in lower && "container" in lower) -> {
+                    val container = IN_USE_CONTAINER.find(raw)
+                        ?.let { it.groupValues[1].ifBlank { it.groupValues[2] } }
+                        ?.takeIf { it.isNotBlank() }
+                    "Cannot delete image $ref: it is in use by " +
+                        (container?.let { "container $it" }
+                            ?: "a container") +
+                        " (a stopped container still counts). " +
+                        "Delete that container first, then delete " +
+                        "the image.\n$raw"
+                }
+                raw.isBlank() -> "Deleting image $ref failed."
+                else -> "Deleting image $ref failed: $raw"
+            }
+        }
+
         fun validatedContainerRef(value: String): String {
             require(CONTAINER_REF.matches(value)) { "Invalid container name/id: $value" }
             return value
@@ -777,6 +884,23 @@ class DockerController(
         /** POSIX single-quote escaping. Pure, unit-tested. */
         fun shellQuote(value: String): String =
             "'" + value.replace("'", "'\\''") + "'"
+
+        /** Parse `docker images --format '{{json .}}'` output. Pure. */
+        fun parseDockerImagesJsonLines(output: String): List<DockerImage> =
+            output.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("{") }
+                .map { line ->
+                    val json = JSONObject(line)
+                    DockerImage(
+                        id = json.optString("ID"),
+                        repository = json.optString("Repository"),
+                        tag = json.optString("Tag"),
+                        size = json.optString("Size"),
+                        createdSince = json.optString("CreatedSince"),
+                    )
+                }
+                .toList()
 
         /** Parse `docker ps --format '{{json .}}'` output. Pure, unit-tested. */
         fun parseDockerPsJsonLines(output: String): List<DockerContainer> =

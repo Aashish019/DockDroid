@@ -198,6 +198,34 @@ class AssetProvisioner(
     }
 
     /**
+     * Download direct-kernel-boot assets (vmlinuz + initramfs)
+     * from the guest-v2 release, SHA-256 verified, to
+     * VmPaths.kernel / initrd. No-op until
+     * [DownloadConfig.USE_GUEST_V2] (assets not published yet).
+     * Best-effort: edk2 boot works without them, so callers
+     * should not fail setup if this fails.
+     */
+    suspend fun provisionKernelAssets(
+        onStage: (String) -> Unit = {},
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!DownloadConfig.USE_GUEST_V2) return@runCatching
+            for ((asset, dest) in listOf(
+                DownloadConfig.kernelImage to paths.kernel,
+                DownloadConfig.initramfsImage to paths.initrd,
+            )) {
+                if (dest.exists() && asset.sha256 != null &&
+                    AssetDownloader.verifySha256(dest, asset.sha256)
+                ) continue
+                onStage("Downloading ${asset.fileName}…")
+                val tmp = File(paths.vmDir, asset.fileName + ".tmp")
+                downloader.download(asset, tmp) { _, _ -> }.getOrThrow()
+                AssetDownloader.installAtomically(tmp, dest)
+            }
+        }
+    }
+
+    /**
      * Extract an .qcow2.xz stream to the disk image path. Writes to a
      * temp file first so a killed extraction never leaves a half-written
      * qcow2 that QEMU would then try to boot.

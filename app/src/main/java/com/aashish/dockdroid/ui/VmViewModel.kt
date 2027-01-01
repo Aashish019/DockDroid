@@ -9,6 +9,7 @@ import com.aashish.dockdroid.vm.AssetProvisioner
 import com.aashish.dockdroid.vm.BusyAction
 import com.aashish.dockdroid.vm.ComposeDeploy
 import com.aashish.dockdroid.vm.DockerController
+import com.aashish.dockdroid.vm.DockerImage
 import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.GuestDns
 import com.aashish.dockdroid.vm.InFlightActions
@@ -75,9 +76,11 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         VmRepository.update { it.copy(busyActions = it.busyActions - key) }
     }
 
-    /** True if a mutating container action/deploy is already running. */
+    /** True if a mutating container/image action/deploy is running. */
     private fun mutatingBusy(): Boolean =
-        inFlight.anyBusyWithPrefix("container:") || inFlight.isBusy("deploy")
+        inFlight.anyBusyWithPrefix("container:") ||
+            inFlight.anyBusyWithPrefix("image:") ||
+            inFlight.isBusy("deploy")
 
     private val prefs =
         application.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
@@ -154,6 +157,13 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                         VmRepository.setStatus(VmStatus.PROVISIONING, stage)
                     },
                 ).getOrThrow()
+                // Direct-kernel assets (guest-v2 only, best-effort:
+                // edk2 boot does not need them).
+                provisioner.provisionKernelAssets(
+                    onStage = { stage ->
+                        VmRepository.setStatus(VmStatus.PROVISIONING, stage)
+                    },
+                )
             }
             VmRepository.update { it.copy(provisionProgress = null) }
             result.fold(
@@ -287,6 +297,68 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             "Could not fetch logs: ${e.message}"
         } finally {
             endAction(key)
+        }
+    }
+
+    /** Refresh the Images list (`docker images`) in the guest. */
+    fun refreshImages() {
+        // Key deliberately not "image:...": listing is read-only
+        // and must not count as a mutating image action.
+        if (!tryBegin("images-refresh", "Listing images")) return
+        viewModelScope.launch {
+            VmRepository.update { it.copy(imagesLoading = true) }
+            try {
+                val images = docker.listImages()
+                VmRepository.update { it.copy(images = images) }
+            } catch (e: Exception) {
+                _snackbar.value = "Could not list images: ${e.message}"
+            } finally {
+                VmRepository.update { it.copy(imagesLoading = false) }
+                endAction("images-refresh")
+            }
+        }
+    }
+
+    /**
+     * Delete [image] (`docker rmi`, no force). Serialised with
+     * container actions/deploy via [mutatingBusy] + the
+     * "image:<key>" in-flight guard, so double taps and parallel
+     * Docker work against the slow guest are rejected the same
+     * way as container delete. If a container still uses the
+     * image, Docker refuses and the in-use reason (and the
+     * blocking container) is surfaced, not forced past.
+     */
+    fun deleteImage(image: DockerImage) {
+        if (mutatingBusy()) {
+            _snackbar.value =
+                "Another container action is still running — " +
+                    "actions are slow under emulation, please wait."
+            return
+        }
+        val key = "image:${image.key}"
+        if (!tryBegin(key, "Deleting image ${image.displayName}")) return
+        viewModelScope.launch {
+            var done = false
+            try {
+                val result = docker.removeImage(image.ref)
+                _snackbar.value = if (result.ok) {
+                    "Deleted image ${image.displayName}"
+                } else {
+                    // Snackbar is transient and this message is
+                    // long (in-use reason + raw Docker text), so
+                    // also keep it in the Logs tab.
+                    DockerController.imageDeleteErrorMessage(
+                        image.displayName, result.stderr,
+                    ).also { VmRepository.appendLog(it) }
+                }
+                done = result.ok
+            } catch (e: Exception) {
+                _snackbar.value =
+                    "Deleting image ${image.displayName} failed: ${e.message}"
+            } finally {
+                endAction(key)
+            }
+            if (done) refreshImages()
         }
     }
 

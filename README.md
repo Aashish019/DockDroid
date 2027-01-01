@@ -255,6 +255,16 @@ release → tag `guest-v1` → attach the exact
 Publish. Until then the pinned URL 404s and first-run download
 fails loudly; it never fetches anything unverified.
 
+**guest-v2 image (built + sandbox-verified 2027-01-01, not yet
+published):** crun default runtime, daemon tuning,
+AllowTcpForwarding/DNS baked in, Limine timeout 1 s,
+rc_parallel, pre-pulled `nginx:alpine` + `hello-world`
+(278,741,060 bytes, SHA-256
+`ae35b2b5c43007bc4df3c764728584cff094765d8a59d10394de158941609091`).
+App still downloads guest-v1 until the author publishes the
+`guest-v2` release and flips `DownloadConfig.USE_GUEST_V2`.
+See docs/GUEST-V2.md for assets, hashes and publish steps.
+
 `scripts/build-alpine-image.sh` + `scripts/provision-alpine.sh`
 describe the build: Alpine aarch64 generic image (pinned to **v3.25**,
 the current stable — v3.21 is end-of-life and Docker lives in the
@@ -350,7 +360,7 @@ Troubleshooting "App not installed":
    the status flips to READY once Docker answers over SSH.
 3. **Containers** tab: refresh, start/stop/restart, view logs, delete
    a container (**Delete**, with confirmation; `docker rm -f`, image
-   kept — image delete is deferred), deploy an
+   kept — delete it from the Images list), deploy an
    image (default example: `docker run -d --name nginx -p 8080:80
    nginx:alpine` — guest 8080 is forwarded to phone 8080, so open
    `http://127.0.0.1:8080` in the phone browser).
