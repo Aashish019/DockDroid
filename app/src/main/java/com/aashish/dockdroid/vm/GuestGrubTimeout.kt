@@ -42,11 +42,40 @@ object GuestGrubTimeout {
      * Production uses root="" and sudo="sudo ".
      */
     fun healCommand(root: String = "", sudo: String = "sudo "): String {
-        val cfg = "$root/boot/grub/grub.cfg"
-        val efiCfg = "$root/boot/efi/EFI/*/grub.cfg"
+        // Alpine cloud/tiny images: kernels under /boot on the
+        // rootfs, a small ESP at /boot/efi (often NOT mounted in
+        // the guest — author phone heal reported NOT_FOUND
+        // 2027-01-01), GRUB binary at EFI/alpine/grubaa64.efi.
+        // Search every plausible location, then (production
+        // only, root="") temp-mount an unmounted vfat ESP.
+        val cfgs = listOf(
+            "$root/boot/grub/grub.cfg",
+            "$root/boot/grub.cfg",
+            "$root/boot/efi/EFI/*/grub.cfg",
+            "$root/boot/efi/grub/grub.cfg",
+            "$root/boot/EFI/*/grub.cfg",
+            "$root/efi/EFI/*/grub.cfg",
+            "$root/efi/grub/grub.cfg",
+        ).joinToString(" ")
         val defaults = "$root/etc/default/grub"
+        val espMount = if (root.isEmpty()) {
+            "if [ \"\$found\" = 0 ]; then " +
+            "for dev in /dev/vda1 /dev/sda1; do " +
+            "[ -b \"\$dev\" ] || continue; " +
+            "grep -qs \"^\$dev \" /proc/mounts && continue; " +
+            "blkid \"\$dev\" 2>/dev/null | grep -qi 'TYPE=\"vfat\"' || continue; " +
+            "mnt=\$(mktemp -d) || continue; " +
+            "if ${sudo}mount -t vfat \"\$dev\" \"\$mnt\" 2>/dev/null; then " +
+            "for f in \"\$mnt\"/EFI/*/grub.cfg \"\$mnt\"/grub/grub.cfg \"\$mnt\"/grub.cfg; do " +
+            "[ -f \"\$f\" ] || continue; found=1; " +
+            "if grep -qs '^set timeout=' \"\$f\" && " +
+            "grep -s '^set timeout=' \"\$f\" | grep -qvs '^set timeout=$TIMEOUT_SECONDS\$'; then " +
+            "${sudo}sed -i 's/^set timeout=.*/set timeout=$TIMEOUT_SECONDS/' \"\$f\" && changed=1; fi; done; " +
+            "${sudo}umount \"\$mnt\" 2>/dev/null; fi; rmdir \"\$mnt\" 2>/dev/null; " +
+            "[ \"\$found\" = 1 ] && break; done; fi; "
+        } else ""
         return "changed=0; found=0; " +
-            "for f in $cfg $efiCfg; do " +
+            "for f in $cfgs; do " +
             "[ -f \"\$f\" ] || continue; found=1; " +
             "if grep -qs '^set timeout=' \"\$f\" && " +
             "grep -s '^set timeout=' \"\$f\" | " +
@@ -58,7 +87,7 @@ object GuestGrubTimeout {
             "grep -s '^#\\?GRUB_TIMEOUT=' $defaults | " +
             "grep -qvs '^GRUB_TIMEOUT=$TIMEOUT_SECONDS\$'; then " +
             "${sudo}sed -i 's/^#\\?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=$TIMEOUT_SECONDS/' " +
-            "$defaults && changed=1; fi; fi; " +
+            "$defaults && changed=1; fi; fi; " + espMount +
             "if [ \"\$changed\" = 1 ]; then echo GRUB-TIMEOUT-HEALED; " +
             "elif [ \"\$found\" = 1 ]; then echo GRUB-TIMEOUT-OK; " +
             "else echo GRUB-TIMEOUT-NOT-FOUND; fi"

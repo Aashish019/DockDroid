@@ -2,7 +2,9 @@
 
 Measured on the author's phone (unrooted, TCG, 2048 MB guest):
 cold boot to READY ~330 s; `hello-world` pull+run 97 s, cached
-30.7 s at `-cpu cortex-a72 -smp 2`. See docs/MEASUREMENTS.md.
+30.7 s at `-cpu cortex-a72 -smp 2`; **snapshot resume to
+READY under a minute (phone-verified 2027-01-01)**.
+See docs/MEASUREMENTS.md.
 
 ## The ceiling
 
@@ -40,11 +42,11 @@ ANSI for display (raw bytes remain in `files/vm/qemu.log`).
 
 Implemented:
 
-- **Snapshot/resume (biggest win, estimate).** Dashboard → *Save
+- **Snapshot/resume (biggest win, phone-verified <60 s).** Dashboard → *Save
   snapshot* when READY (`savevm`, internal qcow2 snapshot), then
   *Resume snapshot* next start (`-loadvm`). Restores RAM+device
   state instead of booting; Docker should answer in well under a
-  minute (**estimate, needs phone measurement**). Costs: saving
+  minute (**measured: under a minute, 2027-01-01**). Costs: saving
   pauses the VM while ~guest-RAM state (~2 GB) is written into the
   qcow2; resume restores containers and guest clock to save time
   (clock steps forward when NTP syncs); dynamic port forwards
@@ -127,6 +129,55 @@ guest disk, so redeploying the same image is the cached time.
   the phone network; unmeasured, off by default. An in-app
   setting was not added (needs daemon restart + validation;
   revisit if a mirror proves useful).
+
+
+## Ranked options (researched 2027-01-01)
+
+Expected gains are **estimates** unless marked measured.
+TCG instruction translation dominates, so anything that
+avoids executing guest code (snapshot, pre-pull, fewer
+daemons) beats tuning how guest code executes.
+
+| # | Option | Expected gain (est.) | Status |
+|---|--------|----------------------|--------|
+| 1 | Snapshot resume | ~330 s → <60 s (**measured**) | Done, phone-verified |
+| 2 | AVF/pKVM backend (Pixel 8+ class) | near-native, 10-50x | Future: needs device with non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` grants via adb; Podroid proves the route [1]. Author device support unknown — check `android.software.virtualization_framework` feature |
+| 3 | Pre-pulled images in guest-v2 | first deploy skips pull entirely | Provision option ready; needs guest-v2 build |
+| 4 | crun instead of runc | container start ~2x on native [2][3]; under TCG seconds per start (est.) | Provision installs crun + default-runtime (guest-v2); runtime heal cannot apk-install |
+| 5 | Direct kernel boot | skips edk2+GRUB: tens of seconds (est.) | Code path ready, off; needs guest-v2 kernel/initrd assets |
+| 6 | daemon.json tuning | multi-layer pull overlap; bounded logs | **Implemented**: heal writes if absent (applies next boot, no dockerd restart); provision bakes full config |
+| 7 | GRUB timeout 1 s + ESP search | seconds per cold boot | **Implemented**: heal now searches Alpine cloud layouts and temp-mounts an unmounted vfat ESP (phone heal had reported NOT_FOUND) |
+| 8 | Host networking deploy | 30 s vs 50 s at old CPU (measured once) | Option exists; re-measure at cortex-a72 |
+| 9 | 1536 MB guest RAM | faster snapshot load/save, less paging; maybe slower Docker | Measure (protocol below) |
+| 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | Not implemented: unproven on arm `virt` + `-nographic` serial; a missing default device could break console/boot. Test in sandbox QEMU first |
+| 11 | kernel `quiet loglevel=3` | serial print cost only; small (est.) | Not implemented: loses boot diagnostics in Logs; revisit if direct-kernel |
+| 12 | OpenRC/initramfs trim (hwdrivers, usb modules) | seconds (est.) | Guest-v2 audit: `rc-status`, `lsmod`; do not blindly disable — networking/docker deps already bit once |
+| 13 | tb-size 512, iothread/virtio-blk data-plane, `cache=unsafe` | unknown; unsafe risks corruption on kill | Not implemented: RAM cost / device-model change / data-loss tradeoff |
+| 14 | `--iptables=false`/`bridge=none`, userland-proxy off | container start seconds (est.) | Rejected for now: breaks `-p` publishing / localhost semantics the app relies on |
+| — | QEMU `microvm` machine | n/a | x86-only machine type [4]; no aarch64 equivalent |
+| — | Firecracker / Cloud Hypervisor | n/a | Require KVM; unrooted phone has no `/dev/kvm` |
+| — | UML (User-Mode Linux) backend | faster than TCG for some workloads [1] | Future research: guest kernel as Android process; Docker-in-UML unproven here |
+
+Docker notes: overlay2 is the default storage driver on
+modern kernels — confirm with `docker info --format
+'{{.Driver}}'` in Terminal; do not pin/change it in
+daemon.json (changing orphans existing images). Containerd
+is already dockerd's runtime layer; bypassing dockerd
+(containerd/nerdctl only) would lose the Docker API/Compose
+the app uses. Build cache already persists in the guest
+disk; small alpine-based images remain the cheapest deploy.
+
+Sources:
+[1] Podroid backends (AVF/pKVM device list, permission
+grants, UML): https://extv.github.io/Podroid/guide/backends.html
+[2] crun vs runc homelab benchmark (~52 ms vs ~98 ms start):
+https://blog.gntech.me/posts/2026-06-16-container-runtimes-runc-vs-crun-docker/
+[3] Mirantis crun support/performance:
+https://www.mirantis.com/blog/mirantis-container-runtime-boosts-performance-with-support-for-crun/
+[4] QEMU microvm docs (i386 machine):
+https://github.com/qemu/qemu/blob/master/docs/system/i386/microvm.rst
+Alpine cloud image layout (kernels in /boot on rootfs, small
+ESP at /boot/efi): https://repos.pyro1121.com/p/alpine/alpine/cloud/alpine-cloud-images/blob/8cf9ac20a67bd17672e82adb09f45655f7c09233/CONFIGURATION.md
 
 ## Phone measurement steps (please report back)
 

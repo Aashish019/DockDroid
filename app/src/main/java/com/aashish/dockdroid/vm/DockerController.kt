@@ -269,6 +269,32 @@ class DockerController(
         return outcome
     }
 
+    /**
+     * Write tuned /etc/docker/daemon.json if absent (parallel
+     * layer downloads, local log driver, live-restore).
+     * Applies next boot; never restarts dockerd at READY
+     * (would stop containers) and never clobbers an existing
+     * file. See GuestDockerDaemon.
+     */
+    suspend fun healDockerDaemonIfNeeded(): GuestDockerDaemon.Outcome {
+        if (dockerDaemonHealDone.get()) return GuestDockerDaemon.Outcome.EXISTS
+        val result = exec(
+            GuestDockerDaemon.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest Docker daemon config check/heal",
+            firstCommandAllowance = false,
+        )
+        val outcome = GuestDockerDaemon.outcome(result.stdout)
+        if (!result.ok || outcome == GuestDockerDaemon.Outcome.UNKNOWN) {
+            throw SshException(
+                "guest Docker daemon heal failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        dockerDaemonHealDone.set(true)
+        return outcome
+    }
+
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(): Boolean = try {
         exec(
@@ -645,6 +671,10 @@ class DockerController(
         private val grubTimeoutHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /** daemon.json heal (GuestDockerDaemon), once per boot. */
+        private val dockerDaemonHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         /**
          * Shared SSH session for app-proxy direct-tcpip channels
          * (openDirectTcpIp). Shared across controller instances
@@ -682,6 +712,7 @@ class DockerController(
             dnsHealDone.set(false)
             sshForwardingHealDone.set(false)
             grubTimeoutHealDone.set(false)
+            dockerDaemonHealDone.set(false)
             closeSharedForwardSession()
         }
 

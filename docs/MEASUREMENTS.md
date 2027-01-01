@@ -344,10 +344,11 @@ is inside QEMU/guest. Real speedups, in order:
 - KVM hardware virtualisation (rooted/KVM-enabled device, or
   Android Virtualization Framework on supported Pixels): guest
   runs at near-native speed. Not available unrooted here.
-- Snapshot resume (savevm/loadvm): restore a booted guest
-  instead of cold-booting. Promising but unimplemented: snapshot
-  size/RAM, qcow2 internal snapshots under TCG, and stale-state
-  (clock, Docker) risks need device testing first.
+- Snapshot resume (savevm/loadvm): **phone-verified
+  2027-01-01 — resume to READY in under a minute** (author:
+  "its up within under a min") vs ~330 s cold boot. Save at
+  READY, stop, resume. Disk+RAM revert to the save point, so
+  re-save after big changes.
 - Direct kernel boot (-kernel/-initrd/-append root=...): skips
   edk2 firmware + bootloader. Expected saving is the firmware
   phase only (seconds to tens of seconds under TCG), not the

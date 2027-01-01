@@ -636,6 +636,26 @@ class QemuVmService : Service() {
                             "Guest GRUB timeout heal failed: ${e.message}"
                         )
                     }
+                    // Tuned daemon.json if absent (parallel pulls,
+                    // local logs, live-restore); applies next
+                    // boot, dockerd is not restarted here.
+                    try {
+                        when (docker.healDockerDaemonIfNeeded()) {
+                            GuestDockerDaemon.Outcome.WRITTEN -> appendLog(
+                                "Guest Docker daemon tuning written " +
+                                    "(daemon.json; applies next boot)."
+                            )
+                            GuestDockerDaemon.Outcome.EXISTS -> appendLog(
+                                "Guest Docker daemon config exists; " +
+                                    "left unchanged."
+                            )
+                            GuestDockerDaemon.Outcome.UNKNOWN -> Unit
+                        }
+                    } catch (e: Exception) {
+                        appendLog(
+                            "Guest Docker daemon heal failed: ${e.message}"
+                        )
+                    }
                 }
                 return
             }

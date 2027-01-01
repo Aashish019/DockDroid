@@ -14,6 +14,12 @@ class GuestGrubTimeoutTest {
         val cmd = GuestGrubTimeout.healCommand()
         assertTrue(cmd.contains("/boot/grub/grub.cfg"))
         assertTrue(cmd.contains("/boot/efi/EFI/*/grub.cfg"))
+        // Alpine cloud layout variants + unmounted-ESP fallback
+        // (author phone heal reported NOT_FOUND 2027-01-01).
+        assertTrue(cmd.contains("/boot/EFI/*/grub.cfg"))
+        assertTrue(cmd.contains("/efi/EFI/*/grub.cfg"))
+        assertTrue(cmd.contains("mount -t vfat"))
+        assertTrue(cmd.contains("umount"))
         assertTrue(cmd.contains("/etc/default/grub"))
         assertTrue(cmd.contains("sudo sed -i"))
         assertTrue(cmd.contains("set timeout=1"))
@@ -93,6 +99,21 @@ class GuestGrubTimeoutTest {
             } finally {
                 empty.deleteRecursively()
             }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `heal finds grub cfg under EFI alpine layout`() {
+        val root = Files.createTempDirectory("dockdroid-grub-efi").toFile()
+        try {
+            val cfg = File(root, "boot/efi/EFI/alpine/grub.cfg")
+            cfg.parentFile!!.mkdirs()
+            cfg.writeText("set timeout=5\nmenuentry 'Alpine' {}\n")
+            assertEquals(GuestGrubTimeout.Outcome.HEALED, runHeal(root))
+            assertTrue(cfg.readText().contains("set timeout=1"))
+            assertEquals(GuestGrubTimeout.Outcome.OK, runHeal(root))
         } finally {
             root.deleteRecursively()
         }

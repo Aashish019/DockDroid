@@ -88,6 +88,10 @@ apk update
 # base image; without it the partition-grow below would silently skip.
 apk add docker docker-cli-compose openssh sudo \
   cloud-utils-growpart e2fsprogs-extra findmnt
+# crun (C OCI runtime): ~2x faster container start than runc
+# (Go) on native hosts; under TCG the saving is multiplied.
+# Optional: if the package is unavailable, runc stays default.
+apk add crun || echo "WARNING: crun unavailable; keeping runc" >&2
 
 # --- Grow root filesystem to fill the disk -----------------------------------
 # build-alpine-image.sh qemu-img-resizes the qcow2 (default 10G), but the
@@ -264,7 +268,7 @@ fi
 # (layout varies; the app also heals this at runtime on old images,
 # GuestGrubTimeout).
 GRUB_FOUND=0
-for f in /boot/grub/grub.cfg /boot/efi/EFI/*/grub.cfg; do
+for f in /boot/grub/grub.cfg /boot/grub.cfg /boot/efi/EFI/*/grub.cfg /boot/efi/grub/grub.cfg /boot/EFI/*/grub.cfg /efi/EFI/*/grub.cfg; do
   [ -f "$f" ] || continue
   GRUB_FOUND=1
   sed -i 's/^set timeout=.*/set timeout=1/' "$f"
@@ -287,14 +291,34 @@ fi
 rc-update add networking boot || true
 rc-update add docker boot
 rc-update add sshd boot
-# Optional registry mirror (see header). Written before docker
-# starts so the daemon picks it up on first start too.
-if [ -n "${REGISTRY_MIRROR:-}" ]; then
-  mkdir -p /etc/docker
-  printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$REGISTRY_MIRROR" \
-    > /etc/docker/daemon.json
+# Tuned daemon.json, written before docker starts so the
+# daemon picks it up on first start: parallel layer downloads
+# (10 vs default 3), local log driver with rotation,
+# live-restore, crun default runtime when installed, optional
+# registry mirror (see header). storage-driver deliberately
+# unset: overlay2 is the modern default and pinning/changing
+# it can orphan existing images. The app heals the same
+# tuning (minus crun/mirror) onto old images only when
+# daemon.json is absent (GuestDockerDaemon).
+mkdir -p /etc/docker
+{
+  echo '{'
+  echo '  "max-concurrent-downloads": 10,'
+  echo '  "log-driver": "local",'
+  echo '  "log-opts": {"max-size": "10m", "max-file": "3"},'
+  printf '  "live-restore": true'
+  if command -v crun >/dev/null 2>&1; then
+    printf ',\n  "runtimes": {"crun": {"path": "%s"}},' "$(command -v crun)"
+    printf '\n  "default-runtime": "crun"'
+  fi
+  if [ -n "${REGISTRY_MIRROR:-}" ]; then
+    printf ',\n  "registry-mirrors": ["%s"]' "$REGISTRY_MIRROR"
+  fi
+  printf '\n}\n'
+} > /etc/docker/daemon.json
+echo "Docker daemon tuning written: $(cat /etc/docker/daemon.json)"
+[ -n "${REGISTRY_MIRROR:-}" ] && \
   echo "Registry mirror configured: $REGISTRY_MIRROR"
-fi
 rc-service docker start || true
 rc-service sshd start || true
 
