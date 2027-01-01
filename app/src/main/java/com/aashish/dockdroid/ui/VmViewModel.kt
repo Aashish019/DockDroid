@@ -13,6 +13,7 @@ import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.GuestDns
 import com.aashish.dockdroid.vm.InFlightActions
 import com.aashish.dockdroid.vm.PortForward
+import com.aashish.dockdroid.vm.PortForwardMessages
 import com.aashish.dockdroid.vm.PortForwardStore
 import com.aashish.dockdroid.vm.QemuVmService
 import com.aashish.dockdroid.vm.QmpClient
@@ -503,7 +504,8 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                                 docker.verifyProxyForwarding(guestPort)
                             VmRepository.appendLog(
                                 "App proxy $hostPort -> guest " +
-                                    "$guestPort verified: $verified"
+                                    "$guestPort verified: " +
+                                    verified.note
                             )
                             withContext(Dispatchers.IO) {
                                 TcpForwardProxies.start(
@@ -517,9 +519,11 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                             applied = forward.copy(viaProxy = true)
-                            "Forwarding $hostPort → guest $guestPort " +
-                                "(app proxy, test channel OK; QEMU " +
-                                "dynamic forward failed)"
+                            // Typed outcome: :22 fallback must not
+                            // read as target test-channel success.
+                            PortForwardMessages.proxyForwarding(
+                                hostPort, guestPort, verified,
+                            )
                         } catch (e: Exception) {
                             // 3) Save for next VM start: boot-time
                             // hostfwd is the phone-proven path.
@@ -530,9 +534,9 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                                     "${e.message}; forward saved for " +
                                     "next VM start"
                             )
-                            "Saved $hostPort → guest $guestPort. " +
-                                "It will apply next time the VM starts " +
-                                "(app proxy failed: ${e.message})"
+                            PortForwardMessages.savedForNextStart(
+                                hostPort, guestPort, e.message,
+                            )
                         }
                     }
                 }

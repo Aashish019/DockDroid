@@ -118,7 +118,11 @@ Key design decisions:
   `AllowTcpForwarding local` (Alpine ships `no`): new images bake it
   in, older images are healed at runtime (edit + sshd reload, existing
   sessions survive), and a real test channel must open before a proxy
-  forward is reported as working.
+  forward is reported as working. If forwarding works but nothing is
+  listening on the target guest port yet, the app says exactly that
+  ("Forward ready … but nothing is listening on guest port N yet")
+  instead of claiming test-channel success; the forward still applies
+  once the service starts.
 - **Nothing fake is committed**: no placeholder binaries, no dummy qcow2,
   no invented checksums. Missing pieces surface in the setup checklist.
 

@@ -405,9 +405,13 @@ class DockerController(
      * "forwarding refused" (real failure, thrown with the heal
      * outcome). Blocking; call off the main thread.
      *
-     * Returns a human note for Logs/UI, e.g. healed/verified.
+     * Returns a typed [ProxyForwardVerification]: the :22
+     * fallback is [ProxyForwardVerification.TargetNotListening],
+     * never reported as target test-channel success.
      */
-    suspend fun verifyProxyForwarding(guestPort: Int): String {
+    suspend fun verifyProxyForwarding(
+        guestPort: Int,
+    ): ProxyForwardVerification {
         val healed = try {
             healSshForwardingIfNeeded()
         } catch (e: Exception) {
@@ -424,16 +428,24 @@ class DockerController(
         return withContext(Dispatchers.IO) {
             try {
                 openDirectTcpIp(guestPort).close()
-                healNote +
-                    "test direct-tcpip channel to guest $guestPort opened OK"
+                ProxyForwardVerification.TargetListening(
+                    healNote +
+                        "test direct-tcpip channel to guest " +
+                        "$guestPort opened OK"
+                )
             } catch (guestError: Exception) {
                 try {
                     openDirectTcpIp(22).close()
-                    healNote +
-                        "test direct-tcpip channel verified via guest " +
-                        "sshd :22; guest $guestPort not accepting yet " +
-                        "(${guestError.message}) — forward will work " +
-                        "once the service listens"
+                    ProxyForwardVerification.TargetNotListening(
+                        note = healNote +
+                            "forwarding verified via guest sshd " +
+                            ":22; guest $guestPort not accepting " +
+                            "yet (${guestError.message}) — " +
+                            "nothing listening on guest port " +
+                            "$guestPort yet, forward will work " +
+                            "once the service starts",
+                        guestPort = guestPort,
+                    )
                 } catch (sshdError: Exception) {
                     throw SshException(
                         healNote +
