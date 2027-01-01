@@ -125,6 +125,12 @@ class TerminalBuffer(
                 partial = StringBuilder()
             }
             else -> {
+                // Drop other C0 controls (BEL, BS, ...) except
+                // tab: they render as garbage boxes in the UI and
+                // carry no text. GRUB/serial output is full of
+                // them around its menu redraws.
+                if (ch.code < 0x20 && ch != '\t') return
+                if (ch.code == 0x7f) return
                 if (pendingCr) {
                     // Redraw: discard the previous segment.
                     partial = StringBuilder()
@@ -156,6 +162,43 @@ class TerminalBuffer(
     companion object {
         const val MAX_LINES = 2_000
         const val MAX_CHARS = 256 * 1024
+    }
+}
+
+/**
+ * Display cleaning for the Logs tab (QEMU + guest serial
+ * console tail) and container logs.
+ *
+ * The raw serial stream is full of ANSI escapes: edk2 and
+ * especially GRUB's menu (cursor addressing `[01;01H`, colours
+ * `[36m`, clear-screen `[2J`, countdown redraws). Shown raw,
+ * the ESC bytes are invisible in Compose and the bracket
+ * fragments look like garbage (author screenshot 2027-01-01).
+ * The raw bytes stay in files/vm/qemu.log; only the display
+ * is cleaned, by feeding the whole tail through the same
+ * stateful [TerminalBuffer] decoder the terminal uses — so
+ * split CSI/OSC/CRLF handling is identical, and cleaning the
+ * whole tail at once means chunk boundaries never matter.
+ * Cursor-positioned text (GRUB menu) loses its layout and
+ * redraws may repeat fragments, but the words stay readable,
+ * which is what a log tail is for.
+ */
+object LogText {
+    // The tail is takeLast()-truncated, so it can start in the
+    // middle of a CSI sequence whose ESC was cut off, leaving
+    // an orphan "[01;01H" fragment at the very start. Strip
+    // such leading fragments (only at the start — a bracketed
+    // fragment later in the text is real content).
+    private val LEADING_ORPHAN_CSI = Regex("^(\\[[0-9;?]*[ -/]*[@-~])+")
+
+    fun cleanForDisplay(text: String): String {
+        if (text.isEmpty()) return text
+        val buffer = TerminalBuffer(
+            maxLines = Int.MAX_VALUE / 2,
+            maxChars = text.length + 1,
+        )
+        buffer.append(LEADING_ORPHAN_CSI.replace(text, ""))
+        return buffer.snapshot()
     }
 }
 

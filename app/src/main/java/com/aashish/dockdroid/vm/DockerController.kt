@@ -241,6 +241,34 @@ class DockerController(
         return GuestSshForwarding.wasHealed(result.stdout)
     }
 
+    /**
+     * Trim GRUB menu timeout to 1 s on images built before
+     * provision-alpine.sh baked it in (real-time seconds saved
+     * every cold boot; 1 s not 0 keeps a recovery interrupt
+     * window). Idempotent, once per boot, in-place sed only —
+     * never regenerates grub.cfg. NOT_FOUND (no GRUB config,
+     * e.g. direct-kernel image) is a normal outcome, not an
+     * error. See GuestGrubTimeout.
+     */
+    suspend fun healGrubTimeoutIfNeeded(): GuestGrubTimeout.Outcome {
+        if (grubTimeoutHealDone.get()) return GuestGrubTimeout.Outcome.OK
+        val result = exec(
+            GuestGrubTimeout.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest GRUB timeout check/heal",
+            firstCommandAllowance = false,
+        )
+        val outcome = GuestGrubTimeout.outcome(result.stdout)
+        if (!result.ok || outcome == GuestGrubTimeout.Outcome.UNKNOWN) {
+            throw SshException(
+                "guest GRUB timeout heal failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        grubTimeoutHealDone.set(true)
+        return outcome
+    }
+
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(): Boolean = try {
         exec(
@@ -613,6 +641,10 @@ class DockerController(
         private val sshForwardingHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /** GRUB timeout heal (GuestGrubTimeout), once per boot. */
+        private val grubTimeoutHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         /**
          * Shared SSH session for app-proxy direct-tcpip channels
          * (openDirectTcpIp). Shared across controller instances
@@ -649,6 +681,7 @@ class DockerController(
             firstCommandTracker.reset()
             dnsHealDone.set(false)
             sshForwardingHealDone.set(false)
+            grubTimeoutHealDone.set(false)
             closeSharedForwardSession()
         }
 

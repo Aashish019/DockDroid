@@ -69,6 +69,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aashish.dockdroid.vm.ComposeDeploy
 import com.aashish.dockdroid.vm.DockerContainer
 import com.aashish.dockdroid.vm.DockerNetworkMode
+import com.aashish.dockdroid.vm.LogText
 import com.aashish.dockdroid.vm.StatusLightColour
 import com.aashish.dockdroid.vm.VmStatus
 import com.aashish.dockdroid.vm.statusLight
@@ -751,7 +752,8 @@ private fun ContainerLogsDialog(container: DockerContainer, vm: VmViewModel, onD
                 if (logs.startsWith("Loading")) CircularProgressIndicator()
                 SelectionContainer {
                     Text(
-                        logs.ifBlank { "(no logs)" },
+                        LogText.cleanForDisplay(logs)
+                            .ifBlank { "(no logs)" },
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -929,16 +931,24 @@ private fun TerminalTab(state: VmUiState, vm: VmViewModel) {
 
 @Composable
 private fun LogsTab(state: VmUiState) {
+    // Raw serial output is full of ANSI escapes (edk2/GRUB
+    // menu redraws) that render as bracket garbage; clean for
+    // display only — raw bytes stay in files/vm/qemu.log.
+    val cleaned = remember(state.logTail) {
+        LogText.cleanForDisplay(state.logTail)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            "QEMU + guest serial console (tail). Full log: files/vm/qemu.log. " +
-                "An interactive terminal is a later step — for now SSH from a " +
-                "terminal app to 127.0.0.1:2222, or use the Containers tab.",
+            "QEMU + guest serial console (tail, ANSI stripped for " +
+                "display; raw log: files/vm/qemu.log). Use the " +
+                "Terminal tab for an interactive guest shell. " +
+                "Firmware warnings at boot (TPM/TRNG \"Not Found\") " +
+                "are expected and harmless — see docs/SPEED.md.",
             style = MaterialTheme.typography.bodySmall,
         )
         SelectionContainer {
             Text(
-                state.logTail.ifBlank { "(no log yet — start the VM)" },
+                cleaned.ifBlank { "(no log yet — start the VM)" },
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier

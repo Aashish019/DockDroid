@@ -434,9 +434,9 @@ the **Ports** tab.
 - **Networking**: user-mode (slirp) NAT only. The guest can reach the
   internet; inbound access is only via explicit host forwards, all bound
   to `127.0.0.1` on the phone.
-- **Terminal**: the Logs tab is a read-only console view for now. An
-  interactive terminal (serial or SSH) is a planned next step; meanwhile
-  SSH to `127.0.0.1:2222` from any terminal app.
+- **Terminal**: interactive SSH shell in the Terminal tab (ANSI
+  stripped, no VT100 emulation — vim/top garble). The Logs tab is
+  the read-only QEMU/serial console, ANSI stripped for display.
 - **Not yet verified**: QEMU-on-Android packaging, guest boot,
   SSH/Docker round-trip, and dynamic hostfwd have not been device-tested.
 

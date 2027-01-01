@@ -14,6 +14,11 @@ phone smoke test; see docs/RELEASE-v2.md.)
 - **Snapshot/resume for fast boot**: Save snapshot when READY
   (`savevm`), Resume snapshot next start (`-loadvm`) with
   cold-boot fallback on failure. Explicit only; see docs/SPEED.md.
+- Logs tab strips ANSI escapes for display (edk2/GRUB menu output
+  was bracket garbage; raw log unchanged). Boot trims:
+  `-boot menu=off,splash-time=0`, GRUB menu timeout 1 s (provision
+  script + runtime heal for existing images). edk2 TPM/TRNG
+  warnings explained in docs/SPEED.md — harmless.
 - Readiness poll backoff capped at 15 s; guest `rc_parallel` and
   optional pre-pulled images / registry mirror in the provision
   script for the guest-v2 image; direct-kernel-boot code path

@@ -35,7 +35,13 @@ import java.io.File
  *   DNS-over-TCP fallback; QEMU connects to it at startup, so the
  *   proxy must listen BEFORE QEMU launches. See GuestDns/DnsProxy.
  * - Boot speed: TCG translation dominates (~330 s to READY on the
- *   author's phone). tb-size=256 enlarges the translation-block
+ *   author's phone). `-boot menu=off,splash-time=0` asks the
+ *   firmware for no interactive boot menu / splash pause
+ *   (syntax per QEMU docs; edk2 may ignore splash-time, which
+ *   is documented as applying with menu=on — harmless either
+ *   way, and it guarantees no firmware prompt wait). The GRUB
+ *   menu countdown is trimmed separately (GuestGrubTimeout).
+ *   tb-size=256 enlarges the translation-block
  *   cache (RAM tradeoff: QEMU RSS was already 2573 MB with a
  *   2048 MB guest). cache=writeback already on. aio=native/
  *   io_uring are not supported in the Termux build (checked), so
@@ -111,6 +117,8 @@ object QemuCommand {
         return buildList {
             add(paths.qemuBinary.absolutePath)
             addAll(listOf("-machine", "virt"))
+            // No firmware boot-menu/splash pause (see header).
+            addAll(listOf("-boot", "menu=off,splash-time=0"))
             if (kvmAvailable) {
                 addAll(listOf("-accel", "kvm"))
                 addAll(listOf("-cpu", "host"))

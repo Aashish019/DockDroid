@@ -43,6 +43,8 @@ class QmpAndQemuCommandTest {
         val cmd = QemuCommand.build(fakePaths(), kvmAvailable = false)
         val joined = cmd.joinToString(" ")
         assertTrue(joined.contains("-machine virt"))
+        // No firmware boot-menu/splash pause.
+        assertTrue(joined.contains("-boot menu=off,splash-time=0"))
         assertTrue(joined.contains("-accel tcg,thread=multi,tb-size=256"))
         // cortex-a72, not max: measured cached hello-world 30.7s vs 50s
         // at 2 vCPUs on the author's phone.

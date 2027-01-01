@@ -1,0 +1,77 @@
+package com.aashish.dockdroid.vm
+
+/**
+ * GRUB menu timeout in the guest — a small, safe boot win.
+ *
+ * Alpine's sys install boots via GRUB, whose menu waits out
+ * `set timeout=` in grub.cfg before booting the default entry
+ * (the countdown visible in the Logs tab). That wait is
+ * real-time seconds even under TCG, so trimming it saves its
+ * full value on every cold boot. It is NOT the main cost
+ * (edk2 + kernel + OpenRC + Docker under TCG is ~330 s to
+ * READY; snapshot resume and direct kernel boot are the big
+ * wins — docs/SPEED.md), just free seconds.
+ *
+ * Target is 1 s, not 0: timeout=0 boots instantly with no
+ * chance to interrupt the menu for recovery (different kernel
+ * entry / edit boot args). 1 s keeps a brief interrupt window
+ * while removing most of the wait.
+ *
+ * New guest images get this baked in by
+ * scripts/provision-alpine.sh. Images already on phones are
+ * healed at runtime over SSH with passwordless sudo, once per
+ * boot at READY (same pattern as GuestDns/GuestSshForwarding).
+ * The heal only seds existing `set timeout=` / `GRUB_TIMEOUT=`
+ * lines in place — it never regenerates grub.cfg
+ * (grub-mkconfig could rewrite entries), never touches menu
+ * entries, and is a no-op when no GRUB config is found (e.g.
+ * a future direct-kernel image).
+ */
+object GuestGrubTimeout {
+    const val TIMEOUT_SECONDS = 1
+
+    enum class Outcome { HEALED, OK, NOT_FOUND, UNKNOWN }
+
+    /**
+     * Idempotent guest shell command. Prints exactly one of
+     * GRUB-TIMEOUT-HEALED / -OK / -NOT-FOUND.
+     *
+     * [root] prefixes every path and [sudo] prefixes writes;
+     * both exist so unit tests can run the exact command
+     * against a fake guest filesystem in the sandbox.
+     * Production uses root="" and sudo="sudo ".
+     */
+    fun healCommand(root: String = "", sudo: String = "sudo "): String {
+        val cfg = "$root/boot/grub/grub.cfg"
+        val efiCfg = "$root/boot/efi/EFI/*/grub.cfg"
+        val defaults = "$root/etc/default/grub"
+        return "changed=0; found=0; " +
+            "for f in $cfg $efiCfg; do " +
+            "[ -f \"\$f\" ] || continue; found=1; " +
+            "if grep -qs '^set timeout=' \"\$f\" && " +
+            "grep -s '^set timeout=' \"\$f\" | " +
+            "grep -qvs '^set timeout=$TIMEOUT_SECONDS\$'; then " +
+            "${sudo}sed -i 's/^set timeout=.*/set timeout=$TIMEOUT_SECONDS/' " +
+            "\"\$f\" && changed=1; fi; done; " +
+            "if [ -f $defaults ]; then found=1; " +
+            "if grep -qs '^#\\?GRUB_TIMEOUT=' $defaults && " +
+            "grep -s '^#\\?GRUB_TIMEOUT=' $defaults | " +
+            "grep -qvs '^GRUB_TIMEOUT=$TIMEOUT_SECONDS\$'; then " +
+            "${sudo}sed -i 's/^#\\?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=$TIMEOUT_SECONDS/' " +
+            "$defaults && changed=1; fi; fi; " +
+            "if [ \"\$changed\" = 1 ]; then echo GRUB-TIMEOUT-HEALED; " +
+            "elif [ \"\$found\" = 1 ]; then echo GRUB-TIMEOUT-OK; " +
+            "else echo GRUB-TIMEOUT-NOT-FOUND; fi"
+    }
+
+    /** Parse healCommand output. */
+    fun outcome(output: String): Outcome = when {
+        output.lineSequence().any { it.trim() == "GRUB-TIMEOUT-HEALED" } ->
+            Outcome.HEALED
+        output.lineSequence().any { it.trim() == "GRUB-TIMEOUT-OK" } ->
+            Outcome.OK
+        output.lineSequence().any { it.trim() == "GRUB-TIMEOUT-NOT-FOUND" } ->
+            Outcome.NOT_FOUND
+        else -> Outcome.UNKNOWN
+    }
+}

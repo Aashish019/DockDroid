@@ -611,6 +611,31 @@ class QemuVmService : Service() {
                                 "retry before app proxy use): ${e.message}"
                         )
                     }
+                    // Trim GRUB menu timeout to 1 s on pre-fix
+                    // images (real-time seconds per cold boot;
+                    // in-place sed, never regenerates grub.cfg).
+                    // See GuestGrubTimeout.
+                    try {
+                        when (docker.healGrubTimeoutIfNeeded()) {
+                            GuestGrubTimeout.Outcome.HEALED -> appendLog(
+                                "Guest GRUB timeout healed: menu " +
+                                    "timeout now 1s (next boot)."
+                            )
+                            GuestGrubTimeout.Outcome.OK -> appendLog(
+                                "Guest GRUB timeout ok (1s)."
+                            )
+                            GuestGrubTimeout.Outcome.NOT_FOUND ->
+                                appendLog(
+                                    "Guest GRUB config not found; " +
+                                        "timeout heal skipped."
+                                )
+                            GuestGrubTimeout.Outcome.UNKNOWN -> Unit
+                        }
+                    } catch (e: Exception) {
+                        appendLog(
+                            "Guest GRUB timeout heal failed: ${e.message}"
+                        )
+                    }
                 }
                 return
             }

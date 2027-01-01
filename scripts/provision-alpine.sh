@@ -256,6 +256,28 @@ fi
 # is static in the image; no DHCP hostname wait. fsck on a clean
 # shutdown is a no-op pass; unclean shutdowns still check (deliberate
 # — skipping fsck risks silent corruption after a killed QEMU).
+#
+# GRUB menu timeout: trim to 1s (real-time seconds saved every cold
+# boot; 1s not 0 keeps a brief menu-interrupt window for recovery).
+# In-place sed of existing lines only — never grub-mkconfig, which
+# could rewrite entries. Missing config is a warning, not a failure
+# (layout varies; the app also heals this at runtime on old images,
+# GuestGrubTimeout).
+GRUB_FOUND=0
+for f in /boot/grub/grub.cfg /boot/efi/EFI/*/grub.cfg; do
+  [ -f "$f" ] || continue
+  GRUB_FOUND=1
+  sed -i 's/^set timeout=.*/set timeout=1/' "$f"
+done
+if [ -f /etc/default/grub ]; then
+  GRUB_FOUND=1
+  sed -i 's/^#\?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' /etc/default/grub
+fi
+if [ "$GRUB_FOUND" = 1 ]; then
+  echo "GRUB menu timeout set to 1s"
+else
+  echo "WARNING: no GRUB config found; menu timeout left as-is" >&2
+fi
 
 # --- Services ------------------------------------------------------------------
 # networking must also be in boot: the tiny cloud image only enables
@@ -299,8 +321,8 @@ grep -q '^PermitRootLogin' /etc/ssh/sshd_config || \
   echo 'PermitRootLogin no' >> /etc/ssh/sshd_config
 
 # SSH local forwarding: the app TCP proxy relays phone ports to
-# guest ports over SSH direct-tcpip channels (dynamic QMP
-# hostfwd_add fails on the phone — see TcpForwardProxy). Alpine's
+# guest ports over SSH direct-tcpip channels (fallback when QEMU
+# dynamic hostfwd_add refuses — see TcpForwardProxy). Alpine's
 # openssh ships "AllowTcpForwarding no", which refuses every such
 # channel. "local" permits the app's direct-tcpip channels while
 # still forbidding remote (-R) listeners in the guest. Rewrite

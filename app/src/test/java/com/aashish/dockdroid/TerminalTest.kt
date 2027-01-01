@@ -1,5 +1,6 @@
 package com.aashish.dockdroid
 
+import com.aashish.dockdroid.vm.LogText
 import com.aashish.dockdroid.vm.TerminalBuffer
 import com.aashish.dockdroid.vm.TerminalCommands
 import com.aashish.dockdroid.vm.TerminalText
@@ -103,6 +104,53 @@ class TerminalTest {
         for (ch in text) drip.append(ch.toString())
         assertEquals(whole.snapshot(), drip.snapshot())
         assertEquals("ok\nprogress 100%\ndone", drip.snapshot())
+    }
+
+    @Test
+    fun `log display strips grub menu ansi garbage`() {
+        // Author screenshot 2027-01-01: GRUB menu cursor
+        // addressing/colours rendered as "[01;01H[36m..." in
+        // the Logs tab. Words must survive, escapes must not.
+        val raw = "BdsDxe: starting Boot0001\r\n" +
+            "\u001B[2J\u001B[01;01H\u001B[36m\u001B[40m" +
+            "GNU GRUB  version 2.12" +
+            "\u001B[04;22H\u001B[32mAlpine Linux" +
+            "\u001B[23;26HThe highlighted entry will be " +
+            "executed automatically in 1s.\r\n" +
+            "Linux version 6.12\r\n"
+        val cleaned = LogText.cleanForDisplay(raw)
+        assertTrue(cleaned.contains("BdsDxe: starting Boot0001"))
+        assertTrue(cleaned.contains("GNU GRUB  version 2.12"))
+        assertTrue(cleaned.contains("Alpine Linux"))
+        assertTrue(cleaned.contains("executed automatically in 1s."))
+        assertTrue(cleaned.contains("Linux version 6.12"))
+        assertTrue(!cleaned.contains("\u001B"))
+        assertTrue(!cleaned.contains("[01;01H"))
+        assertTrue(!cleaned.contains("[36m"))
+    }
+
+    @Test
+    fun `log display strips orphan csi fragment from tail truncation`() {
+        // takeLast() can cut the ESC off a sequence at the
+        // start of the tail, leaving "[01;01H" behind.
+        assertEquals(
+            "hello\n",
+            LogText.cleanForDisplay("[2J[01;01Hhello\n"),
+        )
+        // Bracketed text later in the log is real content.
+        assertEquals(
+            "ok [2J not an escape\n",
+            LogText.cleanForDisplay("ok [2J not an escape\n"),
+        )
+        assertEquals("", LogText.cleanForDisplay(""))
+    }
+
+    @Test
+    fun `log display drops stray control chars keeps tab`() {
+        assertEquals(
+            "a\tb\n",
+            LogText.cleanForDisplay("a\u0007\u0008\tb\u007F\n"),
+        )
     }
 
     @Test
