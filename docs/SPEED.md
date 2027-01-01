@@ -97,17 +97,23 @@ skip edk2+GRUB entirely; snapshot resume skips all of it.
 Measure by timestamping Logs lines (firmware banner → GRUB →
 kernel → READY) on the phone before optimising further.
 
-Prepared, not enabled:
+Prepared, toggle ready, not enabled by default:
 
 - **Direct kernel boot** (`-kernel/-initrd/-append`, skipping
-  edk2+Limine): code path behind `VmConfig.directKernelBoot`
-  (default off, falls back to edk2 if assets missing).
-  Kernel/initramfs extracted from guest-v2, cmdline from
-  limine.conf (`root=LABEL=/ ...`), assets pinned in
-  DownloadConfig and downloaded at setup once guest-v2 is
-  published/enabled. Sandbox measured: SSH 63 s direct vs
-  79 s edk2 (~16 s saving, relative only). The proven
-  `-bios` path stays default until measured on phone.
+  edk2+Limine): Server-mode toggle *Direct kernel boot*
+  (default off). Kernel/initramfs extracted from guest-v2,
+  cmdline from limine.conf (`root=LABEL=/ ...`), assets
+  pinned in DownloadConfig and downloaded at setup once
+  guest-v2 is published/enabled. Fallbacks: toggle on but
+  assets missing → edk2 with a Logs note; QEMU early exit
+  with direct kernel → one retry via edk2. Sandbox
+  measured: SSH 63 s direct vs 79 s edk2 (~16 s saving,
+  relative only). The proven `-bios` path stays default
+  until measured on phone. Enablement path: author
+  publishes guest-v2 → flip `USE_GUEST_V2` → fresh setup
+  downloads kernel assets → toggle on → cold-boot A/B
+  stage timings → re-save snapshot after a direct boot
+  (snapshot state is boot-path specific in practice).
 
 Evaluated, not done:
 
@@ -160,23 +166,117 @@ daemons) beats tuning how guest code executes.
 | # | Option | Expected gain (est.) | Status |
 |---|--------|----------------------|--------|
 | 1 | Snapshot resume | ~330 s → <60 s (**measured**) | Done, phone-verified |
-| 2 | AVF/pKVM backend (Pixel 8+ / Dimensity 9400+ / Exynos 2500 class) | near-native: Podroid Pixel 10 boot 10 s, `docker run alpine true` 0.85 s [1][5] | Future, support-if-present: needs non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` adb grants. **Author phone (Moto Edge 60 Pro, Dimensity 8350 Extreme, Android 17) unlikely** — below the reported D9400+ line; run AVF probe first (docs/COMPETITORS.md) |
+| 2 | AVF/pKVM backend (Pixel 8+ / Dimensity 9400+ / Exynos 2500 class) | near-native: Podroid Pixel 10 boot 10 s, `docker run alpine true` 0.85 s [1][5] | Future, support-if-present: needs non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` adb grants. **Author phone: probe verdict NOT_EXPOSED** (Moto Edge 60 Pro, Android 17, Linux Terminal toggle on, feature/manager absent for third parties) — AVF route closed there; UML is the fast route (docs/UML.md) |
 | 3 | Pre-pulled images in guest-v2 | first deploy skips pull entirely | **Built** (guest-v2, sandbox-verified); awaiting publish + phone test |
 | 4 | crun instead of runc | container start ~2x on native [2][3]; under TCG seconds per start (est.) | **In guest-v2** (crun 1.31 default runtime, sandbox-verified); runtime heal cannot apk-install |
-| 5 | Direct kernel boot | skips edk2+Limine: sandbox 63 s vs 79 s to SSH (measured, relative) | Assets extracted + pinned, off by default; enable after phone measurement |
+| 5 | Direct kernel boot | skips edk2+Limine: sandbox 63 s vs 79 s to SSH (measured, relative) | **Toggle ready** (default off, edk2 fallback on missing assets/early exit); needs guest-v2 publish, then phone A/B |
 | 6 | daemon.json tuning | multi-layer pull overlap; bounded logs | **Implemented**: heal writes if absent (applies next boot, no dockerd restart); provision bakes full config |
 | 7 | Limine timeout 10→1 s (+GRUB/ESP search) | ~9 s per cold boot | **Implemented + in guest-v2**: image boots via Limine, not GRUB (why phone heal said NOT_FOUND); heal handles both |
 | 8 | Host networking deploy | 30 s vs 50 s at old CPU (measured once) | Option exists; re-measure at cortex-a72 |
 | 9 | 1536 MB guest RAM | faster snapshot load/save, less paging; maybe slower Docker | Measure (protocol below) |
-| 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | Not implemented: unproven on arm `virt` + `-nographic` serial; a missing default device could break console/boot. Test in sandbox QEMU first |
-| 11 | kernel `quiet loglevel=3` | serial print cost only; small (est.) | Not implemented: loses boot diagnostics in Logs; revisit if direct-kernel |
-| 12 | OpenRC/initramfs trim (hwdrivers, usb modules) | seconds (est.) | Guest-v2 audit: `rc-status`, `lsmod`; do not blindly disable — networking/docker deps already bit once |
-| 13 | Podroid QEMU tuning parity: per-disk `iothread`, `mitigations=off`, tb-size 512 at ≥2 GB, `elevator=mq-deadline`, zram lz4 1.5x RAM, ext4 `noatime,commit=60,barrier=0`, overlay `metacopy=on` [5] | est. 10-30% boot/pull; mitigations alone 5-15% syscall-heavy [5] | Not implemented: adopt one at a time, phone-measured. iothread = device-model change, sandbox-test first. `cache=unsafe` still rejected (corruption on kill) |
+| 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | **Toggle ready** (experimental, default off, early-exit auto-retry without); unproven on Termux build/phone — A/B cold boot |
+| 11 | kernel `quiet loglevel=3` | serial print cost only; small (est.) | **Toggle ready** (default off; cmdline heal + direct append + provision `GUEST_QUIET=1`); loses boot diagnostics in Logs |
+| 12 | OpenRC/initramfs trim | seconds (est.) | Audit done vs guest-v2 image (below); safe items in provision, risky items listed verify-in-guest |
+| 13 | Podroid tuning parity: iothread, `mitigations=off`, tb-size 512, mq-deadline, zram lz4 1.5x, ext4 `noatime,commit=60` (+nobarrier opt-in), overlay `metacopy=on` [5] | est. 10-30% boot/pull; mitigations 5-15% syscall-heavy [5] | **Implemented as toggles/heals** (see below); phone A/B one at a time. Disk cache mode selectable writeback (default) / writethrough / unsafe (corruption risk, labelled) |
 | 14 | `--iptables=false`/`bridge=none`, userland-proxy off | container start seconds (est.) | Rejected for now: breaks `-p` publishing / localhost semantics the app relies on |
 | 15 | Custom kernel + squashfs/overlay rootfs (Podroid model) | QEMU boot toward tens of seconds (est.; Podroid 33-44 s on their phones [5]) | Future: weeks, kernel pipeline + image format change. Stage-time our 330 s first (docs/COMPETITORS.md) |
 | — | QEMU `microvm` machine | n/a | x86-only machine type [4]; no aarch64 equivalent |
 | — | Firecracker / Cloud Hypervisor | n/a | Require KVM; unrooted phone has no `/dev/kvm` |
-| 16 | UML (User-Mode Linux) backend | Podroid measured ~2.5x boot, 2-4x CPU, no bare-container-start gain [1][5] | Spike candidate: arm64 UML is an out-of-tree port (zalexdev), experimental; phantom-process limit, not a sandbox, GPL kernel binary. Realistic route on author phone if AVF probe fails |
+| 16 | UML (User-Mode Linux) backend | Podroid boot 13-18 s vs QEMU 33-41 s, CPU ~4x, no bare-container-start gain [1][5] | **Spike plan: conditional GO, experimental** — docs/UML.md. AVF NOT_EXPOSED on author phone, so UML is the fast route; phantom-process limit is the GO/NO-GO gate; GPL source obligations; no code/binary yet |
+
+## Guest/QEMU tuning round (2027-01-02, toggles)
+
+All Server-mode toggles, persisted; risky ones default off.
+Gains are Podroid estimates until phone A/B — measure one
+toggle at a time (cold boot stage timings in Logs, pull
+time, cached hello-world).
+
+- **Guest I/O tuning** (default on, heal at READY,
+  runtime-only): mq-deadline scheduler on virtio-blk
+  (module verified in guest-v2 kernel) + ext4 remount
+  `noatime,commit=60` (noatime already in guest fstab;
+  commit=60 also baked into fstab by provision).
+  commit=60 can lose ~60 s metadata on hard kill; fs
+  stays consistent via journal replay.
+- **zram swap** (default off): lz4, 1.5x guest RAM
+  disksize with `mem_limit` 50% RAM (bounds real memory
+  zram can eat), priority 100, heal at READY, idempotent.
+  Compression costs emulated CPU — may help (OOM
+  avoidance) or hurt; snapshot RAM grows with contents.
+- **ext4 nobarrier** (default off): remount heal +
+  provision `GUEST_NOBARRIER=1` fstab. Corruption risk
+  if QEMU killed / battery dies. Snapshot first.
+- **Overlay metacopy**: provision checks the actual
+  driver after first dockerd start. Docker 29 fresh
+  installs default to the containerd `overlayfs`
+  snapshotter, where overlay2 storage-opts do not apply;
+  only if driver is `overlay2` does provision add the
+  documented `overlay2.mountopt=metacopy=on` and restart
+  dockerd. Containerd snapshotter `mount_options` is
+  unverified on Alpine wiring — skipped with a warning,
+  not guessed. Heal template deliberately omits it.
+  Check: `docker info --format '{{.Driver}} {{.DriverStatus}}'`.
+  New layers only.
+- **Disk cache mode**: writeback (default) /
+  writethrough (safer, slower) / unsafe (fastest,
+  corruption risk if killed — labelled in UI). Applies
+  next VM start, both iothread and plain drive paths.
+- **`-nodefaults -no-user-config -serial stdio`**
+  (default off): on `virt` there is no default VGA/USB
+  to remove and GIC/PL011/RTC/fw_cfg are machine-created,
+  so expected gain is near zero — hygiene/A/B only.
+  `-serial stdio` is required: `-nodefaults` removes the
+  serial backend `-nographic` attaches, else the guest
+  boots blind (no Logs/stage timing). Early QEMU exit
+  auto-retries without it. Snapshot cross-load
+  (savevm with/without flags) untested; cold-boot
+  fallback covers failure. Separate candidate:
+  `-machine virt,virtio-mmio-transports=0` (we use
+  virtio-PCI only), test independently.
+- **quiet loglevel=3** (default off): cmdline heal +
+  direct-kernel append + provision `GUEST_QUIET=1`.
+  Serial print cost only; loses Logs boot diagnostics
+  and stage-timing lines — turn off when debugging.
+
+## Guest slimming audit (guest-v2 image, 2027-01-02)
+
+Verified by reading the built guest-v2 rootfs directly
+(runlevels, `/etc/apk/world`, fstab, module tree), not
+guessed. Runlevels: sysinit devfs/dmesg/hwdrivers/mdev;
+boot acpid, bootmisc, cloud-getty, dockdroid-ssh-key,
+docker, hostname, hwclock, modules, networking, sshd,
+swap, sysctl, syslog; default chronyd, networking, sshd.
+World includes alpine-base, chrony, dhcpcd, doas, docker,
+docker-cli-compose, dosfstools, e2fsprogs(+extra), crun,
+findmnt, limine-efi-*, linux-virt, mount, nvme-cli,
+openssh, sgdisk, sudo, tzdata, cloud-utils-growpart.
+apk cache already empty; no man/doc trees.
+
+Done in provision (next image build):
+
+- `rc-update del swap boot` (no swap partition; zram is
+  manual swapon at READY).
+- `rc_tty_number=12` → 1 (one serial console).
+- `apk del cloud-utils-growpart e2fsprogs-extra findmnt
+  doas` after the grow step (provision-only tools; doas
+  duplicates sudo; e2fsprogs stays for fsck).
+- Clear apk cache/tmp, truncate build logs.
+
+Kept deliberately: acpid (ACPI powerdown — Stop VM),
+chronyd (clock after snapshot resume), hwdrivers/modules
+(virtio), cloud-getty (serial recovery console), syslog,
+dhcpcd (slirp DHCP/DNS), tzdata, limine-efi (bootloader
+updates), mount/e2fsprogs (fsck, ESP temp-mount heals).
+
+Verify-in-guest before removing (listed, not done):
+nvme-cli, sgdisk, dosfstools, limine-efi-updater (small;
+rebuild tooling may expect them); hwdrivers trim /
+initramfs module trim via mkinitfs features (usb-storage,
+ena/gve/mana cloud NIC modules in cmdline are dead weight
+on virtio-only, but a bad initramfs = unbootable guest
+with no recovery UI — only with a boot-tested image);
+cloud-getty vs plain getty; dhcpcd vs udhcpc. Measure
+with `rc-status`, `lsmod`, `du` in Terminal first.
 
 Docker notes: overlay2 is the default storage driver on
 modern kernels — confirm with `docker info --format

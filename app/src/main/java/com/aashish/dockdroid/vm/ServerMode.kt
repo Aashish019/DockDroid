@@ -35,6 +35,37 @@ data class ServerSettings(
      * 5-15% on syscall-heavy work (their measurement, not ours).
      */
     val mitigationsOff: Boolean = true,
+    /**
+     * Direct kernel boot (-kernel/-initrd, skip edk2+Limine).
+     * Default off; needs guest-v2 kernel assets on disk,
+     * otherwise the app falls back to edk2, and an early QEMU
+     * exit retries once via edk2. docs/SPEED.md.
+     */
+    val directKernelBoot: Boolean = false,
+    /**
+     * Guest I/O tuning heal at READY: mq-deadline scheduler +
+     * ext4 remount noatime,commit=60. Default on (reversible,
+     * runtime-only; re-applied each boot).
+     */
+    val guestIoTuning: Boolean = true,
+    /**
+     * zram swap (lz4, 1.5x guest RAM) heal at READY. Default
+     * off: compression costs emulated CPU; may help or hurt
+     * under TCG — phone A/B before defaulting on.
+     */
+    val zramSwap: Boolean = false,
+    /**
+     * ext4 nobarrier remount. Default off: faster journal
+     * commits, but a killed QEMU / dead battery can corrupt
+     * the guest filesystem.
+     */
+    val ext4NoBarrier: Boolean = false,
+    /** quiet loglevel=3 cmdline (next cold boot). Default off. */
+    val quietBoot: Boolean = false,
+    /** QEMU -nodefaults. Experimental; default off. */
+    val qemuNoDefaults: Boolean = false,
+    /** Drive cache mode; unsafe = corruption risk if killed. */
+    val diskCacheMode: DiskCacheMode = DiskCacheMode.WRITEBACK,
 ) {
     companion object {
         val DEFAULT = ServerSettings()
@@ -46,6 +77,13 @@ data class ServerSettings(
         const val PREF_WATCHDOG_RESTART = "server_watchdog_restart"
         const val PREF_QEMU_IOTHREAD = "server_qemu_iothread"
         const val PREF_MITIGATIONS_OFF = "server_mitigations_off"
+        const val PREF_DIRECT_KERNEL = "server_direct_kernel"
+        const val PREF_GUEST_IO_TUNING = "server_guest_io_tuning"
+        const val PREF_ZRAM_SWAP = "server_zram_swap"
+        const val PREF_EXT4_NOBARRIER = "server_ext4_nobarrier"
+        const val PREF_QUIET_BOOT = "server_quiet_boot"
+        const val PREF_QEMU_NODEFAULTS = "server_qemu_nodefaults"
+        const val PREF_DISK_CACHE = "server_disk_cache"
     }
 }
 

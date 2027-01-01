@@ -58,12 +58,18 @@ class QemuVmService : Service() {
     @Volatile
     private var bootStageTracker: BootStageTracker? = null
 
-    /** iothread early-exit fallback: retry once without it. */
-    @Volatile
-    private var ioThreadFallbackDone: Boolean = false
+    /**
+     * Early-exit fallbacks for experimental boot features:
+     * if QEMU exits early with direct-kernel / -nodefaults /
+     * iothread active, retry disabling one feature at a time
+     * (in that order) instead of leaving the user at ERROR.
+     * Reset on a fresh user start, kept across retries.
+     */
+    private val fallbackDisabled =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     @Volatile
-    private var currentUseIoThread: Boolean = false
+    private var currentBootFeatures: Set<String> = emptySet()
 
     /**
      * Set by stopVm(), cleared by startVm(). The start coroutine checks it
@@ -99,6 +105,27 @@ class QemuVmService : Service() {
             mitigationsOff = prefs.getBoolean(
                 ServerSettings.PREF_MITIGATIONS_OFF, true,
             ),
+            directKernelBoot = prefs.getBoolean(
+                ServerSettings.PREF_DIRECT_KERNEL, false,
+            ),
+            guestIoTuning = prefs.getBoolean(
+                ServerSettings.PREF_GUEST_IO_TUNING, true,
+            ),
+            zramSwap = prefs.getBoolean(
+                ServerSettings.PREF_ZRAM_SWAP, false,
+            ),
+            ext4NoBarrier = prefs.getBoolean(
+                ServerSettings.PREF_EXT4_NOBARRIER, false,
+            ),
+            quietBoot = prefs.getBoolean(
+                ServerSettings.PREF_QUIET_BOOT, false,
+            ),
+            qemuNoDefaults = prefs.getBoolean(
+                ServerSettings.PREF_QEMU_NODEFAULTS, false,
+            ),
+            diskCacheMode = DiskCacheMode.fromPref(
+                prefs.getString(ServerSettings.PREF_DISK_CACHE, null),
+            ),
         )
     }
 
@@ -106,8 +133,14 @@ class QemuVmService : Service() {
         val settings = serverSettings()
         return VmConfig.DEFAULT.copy(
             useIoThread = settings.qemuIoThread &&
-                !ioThreadFallbackDone,
+                FEATURE_IOTHREAD !in fallbackDisabled,
             mitigationsOff = settings.mitigationsOff,
+            directKernelBoot = settings.directKernelBoot &&
+                FEATURE_DIRECT_KERNEL !in fallbackDisabled,
+            quietBoot = settings.quietBoot,
+            qemuNoDefaults = settings.qemuNoDefaults &&
+                FEATURE_NODEFAULTS !in fallbackDisabled,
+            diskCacheMode = settings.diskCacheMode,
         )
     }
 
@@ -144,7 +177,7 @@ class QemuVmService : Service() {
 
     private fun startVm(
         resume: Boolean = false,
-        ioThreadRetry: Boolean = false,
+        fallbackRetry: Boolean = false,
     ) {
         if (qemuProcess?.isAlive == true || startJob?.isActive == true) return
         stopRequested = false
@@ -168,7 +201,7 @@ class QemuVmService : Service() {
             VmRepository.update { it.copy(snapshotAvailable = false) }
         }
         if (!resume) snapshotFallbackDone = false
-        if (!ioThreadRetry) ioThreadFallbackDone = false
+        if (!fallbackRetry) fallbackDisabled.clear()
         bootStageTracker = BootStageTracker(System.currentTimeMillis())
         bootStageTracker?.mark(BootStages.Stage.QEMU_LAUNCH)
             ?.let { appendLog(it) }
@@ -232,7 +265,26 @@ class QemuVmService : Service() {
                 val extraForwards = VmRepository.state.value.portForwards
                     .filter { !it.builtIn }
                 val config = effectiveConfig()
-                currentUseIoThread = config.useIoThread
+                val directKernel =
+                    QemuCommand.usesDirectKernel(paths, config)
+                currentBootFeatures = buildSet {
+                    if (config.useIoThread) add(FEATURE_IOTHREAD)
+                    if (config.qemuNoDefaults) add(FEATURE_NODEFAULTS)
+                    if (directKernel) add(FEATURE_DIRECT_KERNEL)
+                }
+                if (config.directKernelBoot && !directKernel) {
+                    appendLog(
+                        "Direct kernel boot is on but kernel/" +
+                            "initramfs assets are not on disk " +
+                            "(guest-v2 not published/installed " +
+                            "yet); booting via edk2 instead."
+                    )
+                } else if (directKernel) {
+                    appendLog(
+                        "Boot path: direct kernel " +
+                            "(-kernel/-initrd, skipping edk2+Limine)."
+                    )
+                }
                 val command = QemuCommand.build(
                     paths, config, kvmAvailable = kvm, extraForwards = extraForwards,
                     sshPublicKey = sshPublicKey,
@@ -575,20 +627,32 @@ class QemuVmService : Service() {
         val uptimeMs = if (startedAtMs > 0) {
             System.currentTimeMillis() - startedAtMs
         } else Long.MAX_VALUE
-        // iothread fallback: QEMU exited early with the
-        // iothread device model — retry once without it
-        // rather than leaving the user at ERROR. Syntax is
-        // verified on desktop QEMU, but the Termux build on
-        // the phone is the authority.
-        if (currentUseIoThread && !ioThreadFallbackDone &&
-            !stopRequested && exitCode != 0 &&
-            uptimeMs < IOTHREAD_FALLBACK_WINDOW_MS
+        // Experimental-feature fallback: QEMU exited early
+        // with direct-kernel / -nodefaults / iothread active.
+        // Retry disabling one feature at a time (direct
+        // kernel first: a bad kernel asset must fall back to
+        // the proven edk2 path) rather than ERROR.
+        val featureToDisable = listOf(
+            FEATURE_DIRECT_KERNEL,
+            FEATURE_NODEFAULTS,
+            FEATURE_IOTHREAD,
+        ).firstOrNull {
+            it in currentBootFeatures && it !in fallbackDisabled
+        }
+        if (featureToDisable != null && !stopRequested &&
+            exitCode != 0 &&
+            uptimeMs < FEATURE_FALLBACK_WINDOW_MS
         ) {
-            ioThreadFallbackDone = true
+            fallbackDisabled.add(featureToDisable)
             appendLog(
-                "QEMU exited early with iothread enabled; " +
-                    "retrying once without iothread. " +
-                    "See Logs above for the QEMU error."
+                "QEMU exited early with $featureToDisable " +
+                    "enabled; retrying once without it" +
+                    if (featureToDisable == FEATURE_DIRECT_KERNEL) {
+                        " (edk2 firmware boot)."
+                    } else {
+                        "."
+                    } +
+                    " See Logs above for the QEMU error."
             )
             dnsProxy?.stop()
             dnsProxy = null
@@ -597,7 +661,7 @@ class QemuVmService : Service() {
             watchdogJob?.cancel()
             startJob = null
             withContext(Dispatchers.Main) {
-                startVm(resume = resumeAttempted, ioThreadRetry = true)
+                startVm(resume = resumeAttempted, fallbackRetry = true)
             }
             return@withContext
         }
@@ -729,25 +793,33 @@ class QemuVmService : Service() {
                     }
                     // mitigations=off on the kernel cmdline
                     // (next cold boot; ServerSettings toggle).
-                    if (serverSettings().mitigationsOff) {
+                    val cmdlineFlags = GuestKernelCmdline.flags(
+                        serverSettings().mitigationsOff,
+                        serverSettings().quietBoot,
+                    )
+                    if (cmdlineFlags.isNotEmpty()) {
                         try {
-                            when (docker.healKernelCmdlineIfNeeded()) {
+                            when (docker.healKernelCmdlineIfNeeded(
+                                cmdlineFlags,
+                            )) {
                                 GuestKernelCmdline.Outcome.HEALED ->
                                     appendLog(
                                         "Guest kernel cmdline healed: " +
-                                            "mitigations=off added " +
+                                            cmdlineFlags.joinToString(" ") +
+                                            " added " +
                                             "(applies next cold boot; " +
                                             "re-save snapshot after it)."
                                     )
                                 GuestKernelCmdline.Outcome.OK ->
                                     appendLog(
-                                        "Guest kernel cmdline ok " +
-                                            "(mitigations=off present)."
+                                        "Guest kernel cmdline ok (" +
+                                            cmdlineFlags.joinToString(" ") +
+                                            " present)."
                                     )
                                 GuestKernelCmdline.Outcome.NOT_FOUND ->
                                     appendLog(
                                         "Guest bootloader config not " +
-                                            "found; mitigations heal " +
+                                            "found; cmdline heal " +
                                             "skipped."
                                     )
                                 GuestKernelCmdline.Outcome.UNKNOWN -> Unit
@@ -778,6 +850,27 @@ class QemuVmService : Service() {
                         appendLog(
                             "Guest Docker daemon heal failed: ${e.message}"
                         )
+                    }
+                    // Guest I/O tuning (mq-deadline, ext4
+                    // remount, optional nobarrier/zram):
+                    // runtime-only, once per boot.
+                    val tuning = serverSettings()
+                    if (tuning.guestIoTuning || tuning.zramSwap ||
+                        tuning.ext4NoBarrier
+                    ) {
+                        try {
+                            appendLog(
+                                "Guest I/O tuning: " +
+                                    docker.healGuestTuningIfNeeded(
+                                        tuning,
+                                    ) + "."
+                            )
+                        } catch (e: Exception) {
+                            appendLog(
+                                "Guest I/O tuning failed: " +
+                                    "${e.message}"
+                            )
+                        }
                     }
                 }
                 return
@@ -1032,7 +1125,10 @@ class QemuVmService : Service() {
         // longer than this died for another reason, no fallback.
         private const val SNAPSHOT_FALLBACK_WINDOW_MS = 180_000L
         // iothread device-model failure exits at startup.
-        private const val IOTHREAD_FALLBACK_WINDOW_MS = 60_000L
+        private const val FEATURE_FALLBACK_WINDOW_MS = 60_000L
+        private const val FEATURE_IOTHREAD = "iothread"
+        private const val FEATURE_NODEFAULTS = "-nodefaults"
+        private const val FEATURE_DIRECT_KERNEL = "direct kernel boot"
         private const val SLOW_BOOT_NOTE_MS = 5 * 60 * 1000L
         private const val MAX_LOG_TAIL_CHARS = 32_000
 

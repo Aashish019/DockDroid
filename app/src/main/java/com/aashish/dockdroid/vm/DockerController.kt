@@ -275,12 +275,14 @@ class DockerController(
      * it in. Idempotent, once per boot; applies from next
      * cold boot. See GuestKernelCmdline.
      */
-    suspend fun healKernelCmdlineIfNeeded(): GuestKernelCmdline.Outcome {
+    suspend fun healKernelCmdlineIfNeeded(
+        flags: List<String> = listOf(GuestKernelCmdline.FLAG),
+    ): GuestKernelCmdline.Outcome {
         if (kernelCmdlineHealDone.get()) {
             return GuestKernelCmdline.Outcome.OK
         }
         val result = exec(
-            GuestKernelCmdline.healCommand(),
+            GuestKernelCmdline.healCommand(flags = flags),
             timeoutMs = DockerTimeouts.DEFAULT_MS,
             operation = "guest kernel cmdline check/heal",
             firstCommandAllowance = false,
@@ -320,6 +322,38 @@ class DockerController(
         }
         dockerDaemonHealDone.set(true)
         return outcome
+    }
+
+    /**
+     * Apply guest I/O tuning (GuestTuning: mq-deadline,
+     * ext4 remount, optional nobarrier/zram) once per boot.
+     * Runtime-only; returns per-part summary for Logs.
+     */
+    suspend fun healGuestTuningIfNeeded(
+        settings: ServerSettings,
+    ): String {
+        if (guestTuningHealDone.get()) return "already applied"
+        val result = exec(
+            GuestTuning.healCommand(
+                ioTuning = settings.guestIoTuning,
+                zramSwap = settings.zramSwap,
+                ext4NoBarrier = settings.ext4NoBarrier,
+            ),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest I/O tuning",
+            firstCommandAllowance = false,
+        )
+        if (!result.ok ||
+            GuestTuning.outcome(result.stdout) ==
+            GuestTuning.Outcome.UNKNOWN
+        ) {
+            throw SshException(
+                "guest I/O tuning failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        guestTuningHealDone.set(true)
+        return GuestTuning.summary(result.stdout)
     }
 
     /** True when SSH answers and Docker daemon is up inside the guest. */
@@ -740,6 +774,10 @@ class DockerController(
         private val kernelCmdlineHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /** Guest I/O tuning (GuestTuning), once per boot. */
+        private val guestTuningHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         /**
          * Shared SSH session for app-proxy direct-tcpip channels
          * (openDirectTcpIp). Shared across controller instances
@@ -779,6 +817,7 @@ class DockerController(
             grubTimeoutHealDone.set(false)
             dockerDaemonHealDone.set(false)
             kernelCmdlineHealDone.set(false)
+            guestTuningHealDone.set(false)
             closeSharedForwardSession()
         }
 

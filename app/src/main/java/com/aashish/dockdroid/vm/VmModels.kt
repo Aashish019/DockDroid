@@ -3,6 +3,22 @@ package com.aashish.dockdroid.vm
 import java.io.File
 
 /** Static configuration for the guest. Kept in one place on purpose. */
+/** QEMU drive cache mode (ServerSettings, default writeback). */
+enum class DiskCacheMode(val qemuValue: String, val label: String) {
+    WRITEBACK("writeback", "writeback (default)"),
+    WRITETHROUGH("writethrough", "writethrough (safer, slower)"),
+    UNSAFE("unsafe", "unsafe (fastest, corruption risk)"),
+    ;
+
+    fun next(): DiskCacheMode =
+        entries[(ordinal + 1) % entries.size]
+
+    companion object {
+        fun fromPref(value: String?): DiskCacheMode =
+            entries.firstOrNull { it.name == value } ?: WRITEBACK
+    }
+}
+
 data class VmConfig(
     /**
      * QEMU `-smp` value. Default 2, measured on the author's phone
@@ -52,6 +68,19 @@ data class VmConfig(
     val useIoThread: Boolean = true,
     /** Append mitigations=off to guest kernel cmdline. */
     val mitigationsOff: Boolean = true,
+    /** Append quiet loglevel=3 (less serial output; fewer Logs). */
+    val quietBoot: Boolean = false,
+    /**
+     * QEMU -nodefaults -no-user-config: skip default devices
+     * (VGA/USB/etc probing). Experimental, default off; the
+     * service retries once without it on early QEMU exit.
+     * Serial console is explicit (-nographic), virtio devices
+     * are explicit, so in theory nothing needed is removed —
+     * unproven on the Termux build/phone. docs/SPEED.md.
+     */
+    val qemuNoDefaults: Boolean = false,
+    /** Drive cache mode; unsafe risks corruption if killed. */
+    val diskCacheMode: DiskCacheMode = DiskCacheMode.WRITEBACK,
     // Cmdline from the guest image's limine.conf (verified
     // 2027-01-01), minus initrd= (QEMU -initrd supplies it)
     // and the cloud serial autodetect. root=LABEL=/ matches

@@ -123,6 +123,26 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         mitigationsOff = prefs.getBoolean(
             ServerSettings.PREF_MITIGATIONS_OFF, true,
         ),
+        directKernelBoot = prefs.getBoolean(
+            ServerSettings.PREF_DIRECT_KERNEL, false,
+        ),
+        guestIoTuning = prefs.getBoolean(
+            ServerSettings.PREF_GUEST_IO_TUNING, true,
+        ),
+        zramSwap = prefs.getBoolean(
+            ServerSettings.PREF_ZRAM_SWAP, false,
+        ),
+        ext4NoBarrier = prefs.getBoolean(
+            ServerSettings.PREF_EXT4_NOBARRIER, false,
+        ),
+        quietBoot = prefs.getBoolean(
+            ServerSettings.PREF_QUIET_BOOT, false,
+        ),
+        qemuNoDefaults = prefs.getBoolean(
+            ServerSettings.PREF_QEMU_NODEFAULTS, false,
+        ),
+        diskCacheMode = com.aashish.dockdroid.vm.DiskCacheMode
+            .fromPref(prefs.getString(ServerSettings.PREF_DISK_CACHE, null)),
     )
 
     /** Persist + publish a Server-mode toggle change. */
@@ -143,6 +163,34 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             .putBoolean(
                 ServerSettings.PREF_MITIGATIONS_OFF,
                 settings.mitigationsOff,
+            )
+            .putBoolean(
+                ServerSettings.PREF_DIRECT_KERNEL,
+                settings.directKernelBoot,
+            )
+            .putBoolean(
+                ServerSettings.PREF_GUEST_IO_TUNING,
+                settings.guestIoTuning,
+            )
+            .putBoolean(
+                ServerSettings.PREF_ZRAM_SWAP,
+                settings.zramSwap,
+            )
+            .putBoolean(
+                ServerSettings.PREF_EXT4_NOBARRIER,
+                settings.ext4NoBarrier,
+            )
+            .putBoolean(
+                ServerSettings.PREF_QUIET_BOOT,
+                settings.quietBoot,
+            )
+            .putBoolean(
+                ServerSettings.PREF_QEMU_NODEFAULTS,
+                settings.qemuNoDefaults,
+            )
+            .putString(
+                ServerSettings.PREF_DISK_CACHE,
+                settings.diskCacheMode.name,
             )
             .apply()
         VmRepository.update { it.copy(serverSettings = settings) }

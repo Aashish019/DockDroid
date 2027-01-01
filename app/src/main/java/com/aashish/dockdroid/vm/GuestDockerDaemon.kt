@@ -19,6 +19,15 @@ package com.aashish.dockdroid.vm
  * - log-driver "local" with rotation: cheaper than json-file
  *   and bounded (10m x 3); `docker logs` still works.
  * - live-restore: containers survive a dockerd restart/crash.
+ * Overlay metacopy is deliberately NOT in this template:
+ * Docker 29 fresh installs default to the containerd
+ * overlayfs snapshotter, where overlay2 storage-opts do
+ * not apply (and the documented overlay2 spelling is
+ * overlay2.mountopt=metacopy=on). Provision checks the
+ * actual driver after first dockerd start and only then
+ * enables metacopy for overlay2; see provision-alpine.sh
+ * and docs/SPEED.md. Check yours: docker info
+ * --format '{{.Driver}} {{.DriverStatus}}'.
  * Deliberately NOT set: storage-driver (overlay2 is the
  * default on modern kernels; changing it orphans existing
  * images/containers), iptables/bridge off (breaks -p

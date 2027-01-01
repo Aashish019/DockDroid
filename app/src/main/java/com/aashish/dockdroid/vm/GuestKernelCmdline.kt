@@ -30,6 +30,14 @@ package com.aashish.dockdroid.vm
  */
 object GuestKernelCmdline {
     const val FLAG = "mitigations=off"
+    const val QUIET_FLAGS = "quiet loglevel=3"
+
+    /** Cmdline flags for the enabled toggles, in stable order. */
+    fun flags(mitigationsOff: Boolean, quietBoot: Boolean): List<String> =
+        buildList {
+            if (mitigationsOff) add(FLAG)
+            if (quietBoot) addAll(QUIET_FLAGS.split(" "))
+        }
 
     enum class Outcome { HEALED, OK, NOT_FOUND, UNKNOWN }
 
@@ -42,7 +50,16 @@ object GuestKernelCmdline {
      * against a fake guest filesystem. Production uses
      * root="" and sudo="sudo ".
      */
-    fun healCommand(root: String = "", sudo: String = "sudo "): String {
+    fun healCommand(
+        root: String = "",
+        sudo: String = "sudo ",
+        flags: List<String> = listOf(FLAG),
+    ): String {
+        require(flags.isNotEmpty()) { "no cmdline flags to heal" }
+        require(flags.all { it.matches(Regex("[a-z0-9_.-]+(=[a-z0-9_.-]+)?")) }) {
+            "unsafe cmdline flag"
+        }
+        val flagList = flags.joinToString(" ")
         val limineCfgs = listOf(
             "$root/boot/limine/limine.conf",
             "$root/boot/efi/limine/limine.conf",
@@ -68,30 +85,30 @@ object GuestKernelCmdline {
             "if ${sudo}mount -t vfat \"\$dev\" \"\$mnt\" 2>/dev/null; then " +
             "for f in \"\$mnt\"/limine/limine.conf; do " +
             "[ -f \"\$f\" ] || continue; found=1; " +
-            "if grep -qs '^[[:space:]]*cmdline:' \"\$f\" && " +
-            "! grep -qs '$FLAG' \"\$f\"; then " +
-            "${sudo}sed -i '/^[[:space:]]*cmdline:/s/\$/ $FLAG/' \"\$f\" && changed=1; fi; done; " +
+            "if grep -qs '^[[:space:]]*cmdline:' \"\$f\"; then " +
+            "for fl in $flagList; do grep -qs \"\$fl\" \"\$f\" || " +
+            "{ ${sudo}sed -i \"/^[[:space:]]*cmdline:/s/\\$/ \$fl/\" \"\$f\" && changed=1; }; done; fi; done; " +
             "for f in \"\$mnt\"/EFI/*/grub.cfg \"\$mnt\"/grub/grub.cfg \"\$mnt\"/grub.cfg; do " +
             "[ -f \"\$f\" ] || continue; found=1; " +
-            "if grep -qs '^[[:space:]]*linux' \"\$f\" && " +
-            "! grep -qs '$FLAG' \"\$f\"; then " +
-            "${sudo}sed -i '/^[[:space:]]*linux/s/\$/ $FLAG/' \"\$f\" && changed=1; fi; done; " +
+            "if grep -qs '^[[:space:]]*linux' \"\$f\"; then " +
+            "for fl in $flagList; do grep -qs \"\$fl\" \"\$f\" || " +
+            "{ ${sudo}sed -i \"/^[[:space:]]*linux/s/\\$/ \$fl/\" \"\$f\" && changed=1; }; done; fi; done; " +
             "${sudo}umount \"\$mnt\" 2>/dev/null; fi; rmdir \"\$mnt\" 2>/dev/null; " +
             "[ \"\$found\" = 1 ] && break; done; fi; "
         } else ""
         return "changed=0; found=0; " +
             "for f in $limineCfgs; do " +
             "[ -f \"\$f\" ] || continue; found=1; " +
-            "if grep -qs '^[[:space:]]*cmdline:' \"\$f\" && " +
-            "! grep -qs '$FLAG' \"\$f\"; then " +
-            "${sudo}sed -i '/^[[:space:]]*cmdline:/s/\$/ $FLAG/' " +
-            "\"\$f\" && changed=1; fi; done; " +
+            "if grep -qs '^[[:space:]]*cmdline:' \"\$f\"; then " +
+            "for fl in $flagList; do grep -qs \"\$fl\" \"\$f\" || " +
+            "{ ${sudo}sed -i \"/^[[:space:]]*cmdline:/s/\\$/ \$fl/\" " +
+            "\"\$f\" && changed=1; }; done; fi; done; " +
             "for f in $grubCfgs; do " +
             "[ -f \"\$f\" ] || continue; found=1; " +
-            "if grep -qs '^[[:space:]]*linux' \"\$f\" && " +
-            "! grep -qs '$FLAG' \"\$f\"; then " +
-            "${sudo}sed -i '/^[[:space:]]*linux/s/\$/ $FLAG/' " +
-            "\"\$f\" && changed=1; fi; done; " + espMount +
+            "if grep -qs '^[[:space:]]*linux' \"\$f\"; then " +
+            "for fl in $flagList; do grep -qs \"\$fl\" \"\$f\" || " +
+            "{ ${sudo}sed -i \"/^[[:space:]]*linux/s/\\$/ \$fl/\" " +
+            "\"\$f\" && changed=1; }; done; fi; done; " + espMount +
             "if [ \"\$changed\" = 1 ]; then echo CMDLINE-HEALED; " +
             "elif [ \"\$found\" = 1 ]; then echo CMDLINE-OK; " +
             "else echo CMDLINE-NOT-FOUND; fi"
@@ -113,5 +130,13 @@ object GuestKernelCmdline {
      * the flag when [enabled]. Pure.
      */
     fun withMitigations(append: String, enabled: Boolean): String =
-        if (!enabled || FLAG in append) append else "$append $FLAG"
+        withFlags(append, flags(enabled, quietBoot = false))
+
+    /** Append any missing [flags] to a direct-kernel -append. Pure. */
+    fun withFlags(append: String, flags: List<String>): String {
+        val present = append.split(" ").toSet()
+        val missing = flags.filter { it !in present }
+        return if (missing.isEmpty()) append
+        else append + " " + missing.joinToString(" ")
+    }
 }

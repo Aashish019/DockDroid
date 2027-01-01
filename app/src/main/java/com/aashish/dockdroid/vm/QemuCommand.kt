@@ -102,6 +102,16 @@ object QemuCommand {
         )
     }
 
+    /**
+     * True when this start will use direct kernel boot:
+     * toggle on AND both guest-v2 assets present. Otherwise
+     * edk2 (proven path). Service logs this and uses it for
+     * the early-exit fallback to edk2.
+     */
+    fun usesDirectKernel(paths: VmPaths, config: VmConfig): Boolean =
+        config.directKernelBoot &&
+            paths.kernel.exists() && paths.initrd.exists()
+
     /** TCG translation-block cache size for guest RAM. Pure. */
     fun tbSizeMb(ramMb: Int): Int = if (ramMb >= 2048) 512 else 256
 
@@ -129,6 +139,21 @@ object QemuCommand {
 
         return buildList {
             add(paths.qemuBinary.absolutePath)
+            if (config.qemuNoDefaults) {
+                // Experimental (default off): skip default
+                // devices/user config. Everything we need is
+                // explicit below (virtio-blk/net/rng, serial
+                // via -nographic, QMP). Unproven on Termux
+                // build; service retries without on early exit.
+                addAll(listOf("-nodefaults", "-no-user-config"))
+                // -nodefaults removes the serial chardev
+                // backend -nographic would attach; without
+                // explicit -serial stdio the guest boots
+                // blind (no Logs/stage timing). PL011 itself
+                // is machine-created and stays. Plain stdio,
+                // not mon:stdio (QMP is our control channel).
+                addAll(listOf("-serial", "stdio"))
+            }
             addAll(listOf("-machine", "virt"))
             // No firmware boot-menu/splash pause (see header).
             addAll(listOf("-boot", "menu=off,splash-time=0"))
@@ -152,16 +177,19 @@ object QemuCommand {
             // Direct kernel boot is opt-in (VmConfig.directKernelBoot)
             // and only when kernel+initrd assets are actually present;
             // otherwise fall back to edk2 rather than failing to boot.
-            val directKernel = config.directKernelBoot &&
-                paths.kernel.exists() && paths.initrd.exists()
+            val directKernel = usesDirectKernel(paths, config)
             if (directKernel) {
                 addAll(listOf("-kernel", paths.kernel.absolutePath))
                 addAll(listOf("-initrd", paths.initrd.absolutePath))
                 addAll(
                     listOf(
                         "-append",
-                        GuestKernelCmdline.withMitigations(
-                            config.kernelAppend, config.mitigationsOff,
+                        GuestKernelCmdline.withFlags(
+                            config.kernelAppend,
+                            GuestKernelCmdline.flags(
+                                config.mitigationsOff,
+                                config.quietBoot,
+                            ),
                         ),
                     )
                 )
@@ -186,7 +214,8 @@ object QemuCommand {
                     listOf(
                         "-drive",
                         "file=${paths.diskImage.absolutePath}," +
-                            "if=none,id=drive0,cache=writeback," +
+                            "if=none,id=drive0," +
+                            "cache=${config.diskCacheMode.qemuValue}," +
                             "format=qcow2,aio=threads",
                     )
                 )
@@ -202,7 +231,9 @@ object QemuCommand {
                     listOf(
                         "-drive",
                         "file=${paths.diskImage.absolutePath}," +
-                            "if=virtio,cache=writeback,format=qcow2",
+                            "if=virtio," +
+                            "cache=${config.diskCacheMode.qemuValue}," +
+                            "format=qcow2",
                     )
                 )
             }

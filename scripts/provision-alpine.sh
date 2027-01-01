@@ -27,6 +27,12 @@
 #                    nginx pull is larger). Cost: image size grows by
 #                    the layers (nginx:alpine ~20 MB compressed in
 #                    qcow2, estimate). Recommended for guest-v2.
+#   GUEST_NOBARRIER  set to 1 to add ext4 nobarrier to fstab
+#                    (faster journal; corruption risk if QEMU
+#                    is killed — default off, app toggle too)
+#   GUEST_QUIET      set to 1 to append quiet loglevel=3 to
+#                    the kernel cmdline (default off: boot
+#                    diagnostics in Logs are worth more)
 #   REGISTRY_MIRROR  optional Docker registry mirror URL written to
 #                    /etc/docker/daemon.json registry-mirrors. Only
 #                    helps if the mirror is genuinely closer/faster
@@ -365,6 +371,27 @@ echo "Docker daemon tuning written: $(cat /etc/docker/daemon.json)"
   echo "Registry mirror configured: $REGISTRY_MIRROR"
 rc-service docker start || true
 rc-service sshd start || true
+# Overlay metacopy (metadata-only copy-up, Podroid parity):
+# only for the classic overlay2 driver, with the documented
+# spelling overlay2.mountopt=metacopy=on. Docker 29 fresh
+# installs default to the containerd overlayfs snapshotter,
+# where overlay2 storage-opts do not apply — metacopy there
+# is containerd snapshotter mount_options, unverified on
+# Alpine's dockerd/containerd wiring, so skip and say so
+# rather than writing config that may break dockerd start.
+DOCKER_DRIVER="$(docker info --format '{{.Driver}}' 2>/dev/null || true)"
+echo "Docker storage driver: ${DOCKER_DRIVER:-unknown}"
+if [ "$DOCKER_DRIVER" = overlay2 ]; then
+  if ! grep -qs 'metacopy' /etc/docker/daemon.json; then
+    sed -i 's/"live-restore": true/"live-restore": true,\n  "storage-opts": ["overlay2.mountopt=metacopy=on"]/' \
+      /etc/docker/daemon.json
+    rc-service docker restart || true
+    echo "overlay2 metacopy enabled; verify: docker info"
+  fi
+else
+  echo "WARNING: metacopy skipped (driver is not overlay2;" >&2
+  echo "WARNING: containerd snapshotter config unverified)" >&2
+fi
 
 # Pre-pull common images into the shipped image (see header). Needs
 # working DNS at build time; failure is loud but not fatal — the
@@ -400,6 +427,61 @@ grep -q '^PermitRootLogin' /etc/ssh/sshd_config || \
 sed -i 's/^#\?AllowTcpForwarding.*/AllowTcpForwarding local/' /etc/ssh/sshd_config
 grep -q '^AllowTcpForwarding local' /etc/ssh/sshd_config || \
   echo 'AllowTcpForwarding local' >> /etc/ssh/sshd_config
+
+# --- Guest I/O tuning + slimming ----------------------------------------------
+# fstab: root is already noatime in the tiny image (verified
+# guest-v2); add commit=60 (batch journal commits; up to ~60s
+# metadata loss on hard kill, fs stays consistent). The app
+# also remounts with these at READY on old images
+# (GuestTuning), plus mq-deadline scheduler (runtime-only).
+if [ -f /etc/fstab ]; then
+  if grep -qsE '^LABEL=/[[:space:]]' /etc/fstab && \
+      ! grep -qs 'commit=60' /etc/fstab; then
+    sed -i -E '/^LABEL=\/[[:space:]]/s/(defaults,noatime)/\1,commit=60/' \
+      /etc/fstab
+    echo "fstab root: commit=60 added"
+  fi
+  if [ "${GUEST_NOBARRIER:-}" = 1 ] && \
+      ! grep -qs 'nobarrier' /etc/fstab; then
+    sed -i -E '/^LABEL=\/[[:space:]]/s/(commit=60)/\1,nobarrier/' \
+      /etc/fstab
+    echo "WARNING: fstab root nobarrier (GUEST_NOBARRIER=1)"
+  fi
+fi
+# quiet loglevel=3 only when explicitly requested (see header).
+if [ "${GUEST_QUIET:-}" = 1 ]; then
+  for f in /boot/limine/limine.conf /boot/efi/limine/limine.conf /efi/limine/limine.conf; do
+    [ -f "$f" ] || continue
+    if grep -qs '^[[:space:]]*cmdline:' "$f" && ! grep -qs 'loglevel=3' "$f"; then
+      sed -i '/^[[:space:]]*cmdline:/s/$/ quiet loglevel=3/' "$f"
+      echo "quiet loglevel=3 appended ($f)"
+    fi
+  done
+fi
+# Slimming (audit: docs/SPEED.md "Guest slimming audit";
+# verified against guest-v2 runlevels/world 2027-01-02):
+# - swap service: no swap partition in the image; zram (app
+#   toggle) is swapon'ed manually at READY. Disable.
+# - rc_tty_number 12 -> 1: one serial console is all we use.
+# - grow tools were provision-only; remove after the grow
+#   above (findmnt/e2fsprogs-extra/cloud-utils-growpart).
+#   e2fsprogs itself stays (fsck). doas duplicates sudo.
+# Kept deliberately: acpid (ACPI powerdown), chronyd (clock
+# after snapshot resume), hwdrivers/modules (virtio),
+# cloud-getty (serial console recovery), syslog, sshd,
+# networking, docker. nvme-cli/sgdisk/dosfstools/
+# limine-efi-updater stay for now (small; removal untested
+# against image rebuild tooling — see audit).
+rc-update del swap boot 2>/dev/null || true
+if grep -q '^rc_tty_number=' /etc/rc.conf; then
+  sed -i 's/^rc_tty_number=.*/rc_tty_number=1/' /etc/rc.conf
+fi
+apk del cloud-utils-growpart e2fsprogs-extra findmnt doas \
+  2>/dev/null || echo "WARNING: slimming apk del partially failed" >&2
+# Caches/logs: apk cache is empty in guest-v2 already; keep
+# it that way and drop build-time logs/tmp.
+rm -rf /var/cache/apk/* /tmp/* 2>/dev/null || true
+find /var/log -type f -exec truncate -s 0 {} + 2>/dev/null || true
 
 # --- No secrets in the public image -------------------------------------------
 # Root: locked, no password login (PermitRootLogin no above). Locking

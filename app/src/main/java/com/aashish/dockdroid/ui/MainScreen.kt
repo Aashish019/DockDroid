@@ -427,6 +427,119 @@ private fun ServerModeCard(state: VmUiState, vm: VmViewModel) {
                         "emulation; next cold boot)"
                 )
             }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.directKernelBoot,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(directKernelBoot = it)
+                        )
+                    },
+                )
+                Text(
+                    "Direct kernel boot (skip edk2; needs guest-v2 assets, falls back to edk2)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.guestIoTuning,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(guestIoTuning = it)
+                        )
+                    },
+                )
+                Text(
+                    "Guest I/O tuning: mq-deadline + ext4 commit=60 (at READY)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.zramSwap,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(zramSwap = it)
+                        )
+                    },
+                )
+                Text(
+                    "Guest zram swap lz4 1.5x RAM (experimental; may cost CPU)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.ext4NoBarrier,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(ext4NoBarrier = it)
+                        )
+                    },
+                )
+                Text(
+                    "Guest ext4 nobarrier (faster; corruption risk if killed)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.quietBoot,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(quietBoot = it)
+                        )
+                    },
+                )
+                Text(
+                    "Quiet boot loglevel=3 (next cold boot; fewer Logs)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.qemuNoDefaults,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(qemuNoDefaults = it)
+                        )
+                    },
+                )
+                Text(
+                    "QEMU -nodefaults (experimental; auto-retry without)"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        vm.updateServerSettings(
+                            settings.copy(
+                                diskCacheMode =
+                                    settings.diskCacheMode.next(),
+                            )
+                        )
+                    },
+                ) {
+                    Text("Disk cache: ${settings.diskCacheMode.label}")
+                }
+            }
             Text(
                 state.avfSummary ?: "AVF: probing…",
                 style = MaterialTheme.typography.bodySmall,

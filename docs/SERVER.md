@@ -58,6 +58,27 @@ SSH is never reachable from the LAN through DockDroid.
   Applies from the next **cold** boot — after that boot,
   re-save the snapshot so resumes keep it.
 
+- **Direct kernel boot** (default off): skip edk2+Limine
+  via `-kernel/-initrd`. Needs guest-v2 kernel assets on
+  disk; missing assets or an early QEMU exit fall back to
+  edk2 automatically (Logs say which path booted).
+- **Guest I/O tuning** (default on): mq-deadline +
+  ext4 `noatime,commit=60` remount at READY.
+- **Guest zram swap** (default off): lz4 1.5x RAM;
+  compression costs emulated CPU, A/B it.
+- **Guest ext4 nobarrier** (default off): faster journal,
+  corruption risk if QEMU is killed. Snapshot first.
+- **Quiet boot** (default off): `quiet loglevel=3` next
+  cold boot; fewer Logs diagnostics.
+- **QEMU -nodefaults** (default off, experimental):
+  early exit auto-retries without it.
+- **Disk cache** button: writeback (default) /
+  writethrough (safer, slower) / unsafe (fastest,
+  corruption risk if killed). Next VM start.
+  Details + A/B protocol: docs/SPEED.md. UML backend
+  spike plan (AVF is not exposed on the author's phone):
+  docs/UML.md.
+
 Speed expectations, honestly: cold boot ~330 s and
 container actions tens of seconds under TCG on the author's
 phone; snapshot resume under a minute. Stage timings now
