@@ -215,6 +215,32 @@ class DockerController(
         return GuestDns.wasHealed(result.stdout)
     }
 
+    /**
+     * Heal sshd AllowTcpForwarding to "local" on images built
+     * before provision-alpine.sh baked it in (Alpine ships
+     * "no", which refuses the app proxy's direct-tcpip
+     * channels). Idempotent, once per boot; reloads sshd with
+     * SIGHUP so existing sessions survive. Returns true if
+     * files were rewritten. See GuestSshForwarding.
+     */
+    suspend fun healSshForwardingIfNeeded(): Boolean {
+        if (sshForwardingHealDone.get()) return false
+        val result = exec(
+            GuestSshForwarding.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest SSH forwarding check/heal",
+            firstCommandAllowance = false,
+        )
+        if (!result.ok || !GuestSshForwarding.isConfirmed(result.stdout)) {
+            throw SshException(
+                "guest SSH forwarding heal failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        sshForwardingHealDone.set(true)
+        return GuestSshForwarding.wasHealed(result.stdout)
+    }
+
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(): Boolean = try {
         exec(
@@ -280,32 +306,143 @@ class DockerController(
      * TcpForwardProxy when dynamic QMP hostfwd_add fails on the
      * phone: the app binds the phone port itself and relays each
      * connection through SSH, no QEMU reconfiguration needed.
-     * Caller owns the returned tunnel and must close it.
+     * Caller owns the returned tunnel and must close it (closes
+     * the channel only — see shared session below).
      * Blocking; call off the main thread.
+     *
+     * ONE shared SSH session serves every proxy channel (author
+     * review 2027-01-01): a fresh session per TCP connection is
+     * slow under TCG (full handshake + auth per browser asset)
+     * and a connection burst can hit sshd MaxStartups and get
+     * refused. Channels multiplex over the session instead.
+     * If the shared session has died (VM restart, sshd reload
+     * mishap, network drop), the first channel failure drops it
+     * and retries once on a fresh session. Requires guest
+     * `AllowTcpForwarding local` — see GuestSshForwarding /
+     * healSshForwardingIfNeeded; without it sshd refuses every
+     * channel ("administratively prohibited").
      */
     fun openDirectTcpIp(guestPort: Int): SshTunnel {
         require(guestPort in 1..65535) { "guestPort out of range: $guestPort" }
-        val session = connect(DockerTimeouts.SSH_CONNECT_MS, 0)
-        try {
-            val channel = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
-            channel.setHost("127.0.0.1")
-            channel.setPort(guestPort)
-            channel.setOrgIPAddress("127.0.0.1")
-            channel.setOrgPort(0)
-            // Streams must be grabbed before connect (JSch contract).
-            val input = channel.inputStream
-            val output = channel.outputStream
-            channel.connect(DockerTimeouts.SSH_CONNECT_MS)
-            return SshTunnel(input, output) {
-                try {
+        var lastError: Exception? = null
+        // Two attempts: shared session, then one fresh session if
+        // the shared one turned out to be dead.
+        repeat(2) { attempt ->
+            val session = sharedForwardSession()
+            try {
+                val channel =
+                    session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+                channel.setHost("127.0.0.1")
+                channel.setPort(guestPort)
+                channel.setOrgIPAddress("127.0.0.1")
+                channel.setOrgPort(0)
+                // Streams must be grabbed before connect (JSch contract).
+                val input = channel.inputStream
+                val output = channel.outputStream
+                channel.connect(DockerTimeouts.SSH_CONNECT_MS)
+                return SshTunnel(input, output) {
                     channel.disconnect()
-                } finally {
-                    session.disconnect()
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (!session.isConnected) {
+                    // Dead shared session: drop it so the retry
+                    // (and future channels) reconnect. A live
+                    // session with a refused channel (guest port
+                    // closed, forwarding policy) is NOT dropped —
+                    // reconnecting would not change the answer
+                    // and would churn MaxStartups.
+                    dropSharedForwardSession(session)
+                    if (attempt == 0) return@repeat
+                }
+                throw e
+            }
+        }
+        throw lastError ?: SshException("direct-tcpip to guest $guestPort failed")
+    }
+
+    /** Get-or-connect the shared proxy session. Thread-safe. */
+    private fun sharedForwardSession(): Session =
+        synchronized(forwardSessionLock) {
+            val existing = forwardSession
+            if (existing != null && existing.isConnected) {
+                existing
+            } else {
+                existing?.disconnect()
+                val fresh = connect(DockerTimeouts.SSH_CONNECT_MS, 0)
+                // Keep NAT/idle state warm on a slow guest; a dead
+                // session is then detected by channel failure and
+                // replaced in openDirectTcpIp.
+                fresh.serverAliveInterval = 30_000
+                forwardSession = fresh
+                fresh
+            }
+        }
+
+    private fun dropSharedForwardSession(session: Session) {
+        synchronized(forwardSessionLock) {
+            if (forwardSession === session) forwardSession = null
+        }
+        try {
+            session.disconnect()
+        } catch (e: Exception) {
+            // Already dead.
+        }
+    }
+
+    /**
+     * Verify the app-proxy path actually works before reporting
+     * a forward as live (author review 2027-01-01: binding the
+     * phone port alone is not success — with Alpine's default
+     * `AllowTcpForwarding no` every relay would fail).
+     *
+     * Heals sshd policy first, then opens a real test
+     * direct-tcpip channel. The channel to [guestPort] itself
+     * is tried first; if that fails, a channel to guest sshd
+     * (:22, always listening) distinguishes "forwarding works,
+     * service just is not listening yet" (forward is still
+     * valid — it will work when the service starts) from
+     * "forwarding refused" (real failure, thrown with the heal
+     * outcome). Blocking; call off the main thread.
+     *
+     * Returns a human note for Logs/UI, e.g. healed/verified.
+     */
+    suspend fun verifyProxyForwarding(guestPort: Int): String {
+        val healed = try {
+            healSshForwardingIfNeeded()
+        } catch (e: Exception) {
+            throw SshException(
+                "SSH forwarding heal failed, app proxy cannot work: " +
+                    e.message
+            )
+        }
+        val healNote = if (healed) {
+            "guest sshd AllowTcpForwarding healed to local + reloaded; "
+        } else {
+            "guest sshd AllowTcpForwarding local confirmed; "
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                openDirectTcpIp(guestPort).close()
+                healNote +
+                    "test direct-tcpip channel to guest $guestPort opened OK"
+            } catch (guestError: Exception) {
+                try {
+                    openDirectTcpIp(22).close()
+                    healNote +
+                        "test direct-tcpip channel verified via guest " +
+                        "sshd :22; guest $guestPort not accepting yet " +
+                        "(${guestError.message}) — forward will work " +
+                        "once the service listens"
+                } catch (sshdError: Exception) {
+                    throw SshException(
+                        healNote +
+                            "but test direct-tcpip channel refused: " +
+                            "guest $guestPort: ${guestError.message}; " +
+                            "guest :22: ${sshdError.message}"
+                    )
                 }
             }
-        } catch (e: Exception) {
-            session.disconnect()
-            throw e
         }
     }
 
@@ -455,10 +592,52 @@ class DockerController(
          */
         private val dnsHealDone = java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /**
+         * sshd AllowTcpForwarding heal (GuestSshForwarding),
+         * once per boot, shared like the DNS heal. Reset with
+         * the first-command allowance on VM start/stop — a new
+         * boot may be a different (older) guest image.
+         */
+        private val sshForwardingHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Shared SSH session for app-proxy direct-tcpip channels
+         * (openDirectTcpIp). Shared across controller instances
+         * like the trackers above: service and ViewModel must
+         * not each hold a proxy session. Guarded by
+         * [forwardSessionLock]; channel opens happen outside
+         * the lock so connections proceed in parallel.
+         */
+        private val forwardSessionLock = Any()
+        private var forwardSession: Session? = null
+
+        /**
+         * Drop the shared proxy session. Called when all app
+         * proxies stop (VM stop / before QEMU launch) so no
+         * session lingers into the next boot pointing at a dead
+         * guest. Individual proxy removal keeps the session —
+         * other forwards may still use it.
+         */
+        fun closeSharedForwardSession() {
+            val session = synchronized(forwardSessionLock) {
+                val current = forwardSession
+                forwardSession = null
+                current
+            }
+            try {
+                session?.disconnect()
+            } catch (e: Exception) {
+                // Already dead.
+            }
+        }
+
         /** New boot / VM stopped: next user command is "first" again. */
         fun resetFirstCommandAllowance() {
             firstCommandTracker.reset()
             dnsHealDone.set(false)
+            sshForwardingHealDone.set(false)
+            closeSharedForwardSession()
         }
 
         /**

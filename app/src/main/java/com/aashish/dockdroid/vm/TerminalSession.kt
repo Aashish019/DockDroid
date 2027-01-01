@@ -44,6 +44,20 @@ object TerminalText {
  * lines (and a hard char cap) so a chatty command cannot OOM
  * the app. Thread-safe; the SSH reader thread appends while
  * the UI reads snapshots. Pure, unit-tested.
+ *
+ * Decoding is STATEFUL across chunks (author review
+ * 2027-01-01): the reader gets arbitrary byte-chunk boundaries,
+ * so "\r\n" can split between reads (old per-chunk stripAnsi
+ * treated the trailing "\r" as a redraw and lost the line),
+ * and ANSI CSI/OSC sequences can split mid-sequence. This
+ * buffer therefore runs a small state machine over the char
+ * stream: escape state, pending-CR state, and the current
+ * partial line all persist between append() calls.
+ *  - "\r" then "\n" (even split across chunks) = one newline.
+ *  - "\r" then printable text = redraw: partial line replaced.
+ *  - CSI (ESC [ ... final), OSC (ESC ] ... BEL / ESC \), charset
+ *    selects (ESC ( X) and two-char escapes are consumed even
+ *    when split across chunks.
  */
 class TerminalBuffer(
     private val maxLines: Int = MAX_LINES,
@@ -52,20 +66,38 @@ class TerminalBuffer(
     private val lines = ArrayDeque<String>()
     private var partial = StringBuilder()
 
+    private enum class DecodeState { NORMAL, ESC, CSI, OSC, OSC_ESC, CHARSET }
+
+    private var decodeState = DecodeState.NORMAL
+
+    /** Saw '\r'; next char decides newline vs redraw. */
+    private var pendingCr = false
+
     @Synchronized
     fun append(chunk: String) {
-        val text = TerminalText.stripAnsi(chunk)
-        var start = 0
-        while (true) {
-            val newline = text.indexOf('\n', start)
-            if (newline < 0) {
-                partial.append(text.substring(start))
-                break
+        for (ch in chunk) {
+            when (decodeState) {
+                DecodeState.NORMAL -> appendNormal(ch)
+                DecodeState.ESC -> decodeState = when (ch) {
+                    '[' -> DecodeState.CSI
+                    ']' -> DecodeState.OSC
+                    '(' -> DecodeState.CHARSET
+                    else -> DecodeState.NORMAL // two-char escape
+                }
+                DecodeState.CSI -> {
+                    // Parameter/intermediate bytes 0x20-0x3F, then
+                    // one final byte 0x40-0x7E ends the sequence.
+                    if (ch in '@'..'~') decodeState = DecodeState.NORMAL
+                }
+                DecodeState.OSC -> decodeState = when (ch) {
+                    '\u0007' -> DecodeState.NORMAL
+                    '\u001B' -> DecodeState.OSC_ESC
+                    else -> DecodeState.OSC
+                }
+                DecodeState.OSC_ESC -> decodeState =
+                    if (ch == '\\') DecodeState.NORMAL else DecodeState.OSC
+                DecodeState.CHARSET -> decodeState = DecodeState.NORMAL
             }
-            partial.append(text.substring(start, newline))
-            lines.addLast(partial.toString())
-            partial = StringBuilder()
-            start = newline + 1
         }
         while (lines.size > maxLines) lines.removeFirst()
         // Hard cap even for one gigantic line / partial prompt.
@@ -77,6 +109,32 @@ class TerminalBuffer(
         }
     }
 
+    private fun appendNormal(ch: Char) {
+        when (ch) {
+            '\u001B' -> decodeState = DecodeState.ESC
+            '\r' -> {
+                // A second bare '\r' redraws again; the line is
+                // replaced when the next printable char arrives.
+                pendingCr = true
+            }
+            '\n' -> {
+                // CRLF (pendingCr) and bare LF both end the line
+                // exactly once — no line lost on a split CRLF.
+                pendingCr = false
+                lines.addLast(partial.toString())
+                partial = StringBuilder()
+            }
+            else -> {
+                if (pendingCr) {
+                    // Redraw: discard the previous segment.
+                    partial = StringBuilder()
+                    pendingCr = false
+                }
+                partial.append(ch)
+            }
+        }
+    }
+
     @Synchronized
     fun snapshot(): String =
         (lines + partial.toString()).joinToString("\n")
@@ -85,6 +143,8 @@ class TerminalBuffer(
     fun clear() {
         lines.clear()
         partial = StringBuilder()
+        decodeState = DecodeState.NORMAL
+        pendingCr = false
     }
 
     @Synchronized

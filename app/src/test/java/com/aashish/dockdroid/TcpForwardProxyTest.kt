@@ -18,7 +18,12 @@ import java.net.Socket
  * App-side TCP proxy fallback (dynamic hostfwd_add failed on the
  * phone with "socket not created", 2027-01-01). The guest side is
  * faked with an echo "tunnel" so the relay logic is tested on the
- * JVM without SSH/QEMU.
+ * JVM without SSH/QEMU. NOTE: this cannot catch guest sshd
+ * policy — Alpine ships `AllowTcpForwarding no`, which refuses
+ * real direct-tcpip channels (author review 2027-01-01). That
+ * path is covered by GuestSshForwardingTest (heal command) and
+ * the live test channel in DockerController.verifyProxyForwarding
+ * before a forward is reported as working.
  */
 class TcpForwardProxyTest {
 

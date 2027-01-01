@@ -55,6 +55,57 @@ class TerminalTest {
     }
 
     @Test
+    fun `split crlf across chunks keeps the line`() {
+        // Author review 2027-01-01: per-chunk stripAnsi treated
+        // a trailing '\r' as redraw and lost the line when
+        // "\r\n" split between reads.
+        val buffer = TerminalBuffer()
+        buffer.append("hello\r")
+        buffer.append("\nworld\r\n")
+        assertEquals("hello\nworld\n", buffer.snapshot())
+    }
+
+    @Test
+    fun `split redraw across chunks replaces segment`() {
+        val buffer = TerminalBuffer()
+        buffer.append("Downloading 10%\r")
+        buffer.append("Downloading 100%\n")
+        assertEquals("Downloading 100%\n", buffer.snapshot())
+    }
+
+    @Test
+    fun `split ansi csi across chunks`() {
+        val buffer = TerminalBuffer()
+        buffer.append("\u001B[1;3")
+        buffer.append("2mhello\u001B[")
+        buffer.append("0m world\n")
+        assertEquals("hello world\n", buffer.snapshot())
+    }
+
+    @Test
+    fun `split osc across chunks`() {
+        val buffer = TerminalBuffer()
+        buffer.append("\u001B]0;window ti")
+        buffer.append("tle\u0007prompt$ ")
+        assertEquals("prompt$ ", buffer.snapshot())
+        // OSC terminated by ESC \ split between the two chars.
+        val buffer2 = TerminalBuffer()
+        buffer2.append("\u001B]0;title\u001B")
+        buffer2.append("\\after\n")
+        assertEquals("after\n", buffer2.snapshot())
+    }
+
+    @Test
+    fun `char by char chunks equal whole chunk`() {
+        val text = "\u001B[32mok\u001B[0m\r\nprogress 10%\rprogress 100%\r\ndone"
+        val whole = TerminalBuffer().apply { append(text) }
+        val drip = TerminalBuffer()
+        for (ch in text) drip.append(ch.toString())
+        assertEquals(whole.snapshot(), drip.snapshot())
+        assertEquals("ok\nprogress 100%\ndone", drip.snapshot())
+    }
+
+    @Test
     fun `quick commands and ctrl c`() {
         assertTrue("docker ps" in TerminalCommands.QUICK)
         assertTrue("df -h" in TerminalCommands.QUICK)

@@ -111,9 +111,14 @@ Key design decisions:
   QEMU 11.1.4, 2027-01-01) dynamic add fails with `socket not created`
   even though boot-time hostfwd binds fine and the same syntax works on
   desktop QEMU 8.2.2 — so the app falls back to an **app-side TCP proxy**
-  (binds the phone port itself, relays via SSH direct-tcpip to the
-  guest port) and saves the forward so it also applies via boot-time
-  hostfwd at next VM start. Either way: no reboot needed.
+  (binds the phone port itself, relays via SSH direct-tcpip channels
+  multiplexed over one shared SSH session to the guest port) and saves
+  the forward so it also applies via boot-time hostfwd at next VM
+  start. Either way: no reboot needed. Direct-tcpip needs guest sshd
+  `AllowTcpForwarding local` (Alpine ships `no`): new images bake it
+  in, older images are healed at runtime (edit + sshd reload, existing
+  sessions survive), and a real test channel must open before a proxy
+  forward is reported as working.
 - **Nothing fake is committed**: no placeholder binaries, no dummy qcow2,
   no invented checksums. Missing pieces surface in the setup checklist.
 

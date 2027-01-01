@@ -298,6 +298,19 @@ grep -q '^PasswordAuthentication' /etc/ssh/sshd_config || \
 grep -q '^PermitRootLogin' /etc/ssh/sshd_config || \
   echo 'PermitRootLogin no' >> /etc/ssh/sshd_config
 
+# SSH local forwarding: the app TCP proxy relays phone ports to
+# guest ports over SSH direct-tcpip channels (dynamic QMP
+# hostfwd_add fails on the phone — see TcpForwardProxy). Alpine's
+# openssh ships "AllowTcpForwarding no", which refuses every such
+# channel. "local" permits the app's direct-tcpip channels while
+# still forbidding remote (-R) listeners in the guest. Rewrite
+# ALL AllowTcpForwarding lines (sshd uses the first obtained
+# value); append if none exists. Idempotent. Images built before
+# this are healed at runtime by the app (GuestSshForwarding).
+sed -i 's/^#\?AllowTcpForwarding.*/AllowTcpForwarding local/' /etc/ssh/sshd_config
+grep -q '^AllowTcpForwarding local' /etc/ssh/sshd_config || \
+  echo 'AllowTcpForwarding local' >> /etc/ssh/sshd_config
+
 # --- No secrets in the public image -------------------------------------------
 # Root: locked, no password login (PermitRootLogin no above). Locking
 # here does not kill a build-time root SSH session already connected.
@@ -348,6 +361,14 @@ grep -q '^PermitRootLogin no' /etc/ssh/sshd_config || {
   echo "ERROR: PermitRootLogin no not set" >&2; FAIL=1; }
 grep -q '^PasswordAuthentication no' /etc/ssh/sshd_config || {
   echo "ERROR: PasswordAuthentication no not set" >&2; FAIL=1; }
+grep -q '^AllowTcpForwarding local' /etc/ssh/sshd_config || {
+  echo "ERROR: AllowTcpForwarding local not set (app TCP proxy" >&2
+  echo "ERROR: direct-tcpip channels would be refused)" >&2; FAIL=1; }
+if grep -qE '^AllowTcpForwarding[[:space:]]+(no|yes|remote|all)' \
+    /etc/ssh/sshd_config; then
+  echo "ERROR: conflicting AllowTcpForwarding line in sshd_config" >&2
+  FAIL=1
+fi
 echo "Image /etc/ssh contents:"
 ls -l /etc/ssh/
 echo "Shadow entries (docker/root):"

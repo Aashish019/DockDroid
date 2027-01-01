@@ -492,7 +492,19 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         // 2) App-side TCP proxy via SSH direct-tcpip:
                         // works now, no reboot, no QEMU cooperation.
+                        // Verify BEFORE claiming success (author
+                        // review 2027-01-01): heal guest sshd
+                        // AllowTcpForwarding (Alpine ships "no" —
+                        // every relay would be refused) and open a
+                        // real test channel. Binding the phone port
+                        // alone is not success.
                         try {
+                            val verified =
+                                docker.verifyProxyForwarding(guestPort)
+                            VmRepository.appendLog(
+                                "App proxy $hostPort -> guest " +
+                                    "$guestPort verified: $verified"
+                            )
                             withContext(Dispatchers.IO) {
                                 TcpForwardProxies.start(
                                     TcpForwardProxy(
@@ -506,18 +518,21 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             applied = forward.copy(viaProxy = true)
                             "Forwarding $hostPort → guest $guestPort " +
-                                "(app proxy; QEMU dynamic forward failed)"
+                                "(app proxy, test channel OK; QEMU " +
+                                "dynamic forward failed)"
                         } catch (e: Exception) {
                             // 3) Save for next VM start: boot-time
                             // hostfwd is the phone-proven path.
+                            // Surface the real proxy/heal error, not
+                            // just the QMP one.
                             VmRepository.appendLog(
-                                "TCP proxy bind $hostPort failed: " +
+                                "TCP proxy $hostPort failed: " +
                                     "${e.message}; forward saved for " +
                                     "next VM start"
                             )
                             "Saved $hostPort → guest $guestPort. " +
                                 "It will apply next time the VM starts " +
-                                "(dynamic forward failed: ${qmpError.message})"
+                                "(app proxy failed: ${e.message})"
                         }
                     }
                 }
@@ -599,6 +614,17 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     private var terminalTunnel: SshTunnel? = null
     private var terminalReader: Thread? = null
 
+    /**
+     * Terminal session generation (author review 2027-01-01):
+     * after Reconnect, the OLD reader thread's finally block
+     * could run after the new session connected and set
+     * connected=false on it. Every connect/disconnect bumps
+     * the generation; reader/send callbacks capture theirs and
+     * ignore themselves once stale.
+     */
+    private val terminalGeneration =
+        java.util.concurrent.atomic.AtomicInteger(0)
+
     fun connectTerminal() {
         if (_terminalConnected.value) return
         if (state.value.status != VmStatus.READY) {
@@ -606,9 +632,16 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (!tryBegin("terminal:connect", "Connecting terminal")) return
+        val generation = terminalGeneration.incrementAndGet()
         viewModelScope.launch {
             try {
                 val tunnel = withContext(Dispatchers.IO) { docker.openShell() }
+                if (terminalGeneration.get() != generation) {
+                    // Disconnected/reconnected while connecting:
+                    // this tunnel is already stale, do not adopt it.
+                    tunnel.close()
+                    return@launch
+                }
                 terminalTunnel = tunnel
                 _terminalConnected.value = true
                 terminalBuffer.append(
@@ -619,9 +652,10 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 terminalReader = Thread({
                     val buffer = ByteArray(4096)
                     try {
-                        while (true) {
+                        while (terminalGeneration.get() == generation) {
                             val read = tunnel.input.read(buffer)
                             if (read < 0) break
+                            if (terminalGeneration.get() != generation) break
                             terminalBuffer.append(
                                 String(buffer, 0, read, Charsets.UTF_8)
                             )
@@ -631,15 +665,22 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     } catch (e: Exception) {
                         // Channel closed (VM stop / disconnect).
                     } finally {
-                        _terminalConnected.value = false
+                        // Only the CURRENT session's reader may
+                        // flip connected off; a stale reader from
+                        // before a reconnect must not touch it.
+                        if (terminalGeneration.get() == generation) {
+                            _terminalConnected.value = false
+                        }
                     }
                 }, "dockdroid-terminal-reader").apply {
                     isDaemon = true
                     start()
                 }
             } catch (e: Exception) {
-                _snackbar.value = "Terminal connect failed: ${e.message}"
-                _terminalConnected.value = false
+                if (terminalGeneration.get() == generation) {
+                    _snackbar.value = "Terminal connect failed: ${e.message}"
+                    _terminalConnected.value = false
+                }
             } finally {
                 endAction("terminal:connect")
             }
@@ -652,24 +693,30 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             _snackbar.value = "Terminal is not connected."
             return
         }
+        val generation = terminalGeneration.get()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 tunnel.output.write((command + "\n").toByteArray(Charsets.UTF_8))
                 tunnel.output.flush()
             } catch (e: Exception) {
-                _terminalConnected.value = false
+                if (terminalGeneration.get() == generation) {
+                    _terminalConnected.value = false
+                }
             }
         }
     }
 
     fun sendTerminalCtrlC() {
         val tunnel = terminalTunnel ?: return
+        val generation = terminalGeneration.get()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 tunnel.output.write(byteArrayOf(TerminalCommands.CTRL_C))
                 tunnel.output.flush()
             } catch (e: Exception) {
-                _terminalConnected.value = false
+                if (terminalGeneration.get() == generation) {
+                    _terminalConnected.value = false
+                }
             }
         }
     }
@@ -680,6 +727,9 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectTerminal() {
+        // Bump first: the old reader's finally and any in-flight
+        // send/connect callbacks become stale immediately.
+        terminalGeneration.incrementAndGet()
         terminalTunnel?.close()
         terminalTunnel = null
         terminalReader = null

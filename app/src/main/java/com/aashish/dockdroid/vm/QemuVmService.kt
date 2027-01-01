@@ -181,6 +181,7 @@ class QemuVmService : Service() {
                 // before QEMU's boot-time hostfwd binds the same
                 // saved forwards (phone-proven path).
                 TcpForwardProxies.stopAll()
+                DockerController.closeSharedForwardSession()
                 // Port forwards saved while the VM was stopped apply now.
                 val extraForwards = VmRepository.state.value.portForwards
                     .filter { !it.builtIn }
@@ -585,6 +586,29 @@ class QemuVmService : Service() {
                         appendLog(
                             "Guest DNS heal failed (will retry on " +
                                 "deploy): ${e.message}"
+                        )
+                    }
+                    // Heal sshd AllowTcpForwarding on pre-fix guest
+                    // images (Alpine ships "no"; the app TCP proxy's
+                    // direct-tcpip channels would all be refused).
+                    // Reload is SIGHUP — existing sessions survive.
+                    // Proxy start retries/verifies before reporting
+                    // a forward live. See GuestSshForwarding.
+                    try {
+                        val healed = docker.healSshForwardingIfNeeded()
+                        appendLog(
+                            if (healed) {
+                                "Guest SSH forwarding healed: " +
+                                    "AllowTcpForwarding local, sshd reloaded."
+                            } else {
+                                "Guest SSH forwarding ok " +
+                                    "(AllowTcpForwarding local)."
+                            }
+                        )
+                    } catch (e: Exception) {
+                        appendLog(
+                            "Guest SSH forwarding heal failed (will " +
+                                "retry before app proxy use): ${e.message}"
                         )
                     }
                 }
