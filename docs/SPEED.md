@@ -149,7 +149,7 @@ daemons) beats tuning how guest code executes.
 | # | Option | Expected gain (est.) | Status |
 |---|--------|----------------------|--------|
 | 1 | Snapshot resume | ~330 s → <60 s (**measured**) | Done, phone-verified |
-| 2 | AVF/pKVM backend (Pixel 8+ class) | near-native, 10-50x | Future: needs device with non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` grants via adb; Podroid proves the route [1]. Author device support unknown — check `android.software.virtualization_framework` feature |
+| 2 | AVF/pKVM backend (Pixel 8+ / Dimensity 9400+ / Exynos 2500 class) | near-native: Podroid Pixel 10 boot 10 s, `docker run alpine true` 0.85 s [1][5] | Future, support-if-present: needs non-protected VM support + `MANAGE_VIRTUAL_MACHINE`/`USE_CUSTOM_VIRTUAL_MACHINE` adb grants. **Author phone (Moto Edge 60 Pro, Dimensity 8350 Extreme, Android 17) unlikely** — below the reported D9400+ line; run AVF probe first (docs/COMPETITORS.md) |
 | 3 | Pre-pulled images in guest-v2 | first deploy skips pull entirely | **Built** (guest-v2, sandbox-verified); awaiting publish + phone test |
 | 4 | crun instead of runc | container start ~2x on native [2][3]; under TCG seconds per start (est.) | **In guest-v2** (crun 1.31 default runtime, sandbox-verified); runtime heal cannot apk-install |
 | 5 | Direct kernel boot | skips edk2+Limine: sandbox 63 s vs 79 s to SSH (measured, relative) | Assets extracted + pinned, off by default; enable after phone measurement |
@@ -160,11 +160,12 @@ daemons) beats tuning how guest code executes.
 | 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | Not implemented: unproven on arm `virt` + `-nographic` serial; a missing default device could break console/boot. Test in sandbox QEMU first |
 | 11 | kernel `quiet loglevel=3` | serial print cost only; small (est.) | Not implemented: loses boot diagnostics in Logs; revisit if direct-kernel |
 | 12 | OpenRC/initramfs trim (hwdrivers, usb modules) | seconds (est.) | Guest-v2 audit: `rc-status`, `lsmod`; do not blindly disable — networking/docker deps already bit once |
-| 13 | tb-size 512, iothread/virtio-blk data-plane, `cache=unsafe` | unknown; unsafe risks corruption on kill | Not implemented: RAM cost / device-model change / data-loss tradeoff |
+| 13 | Podroid QEMU tuning parity: per-disk `iothread`, `mitigations=off`, tb-size 512 at ≥2 GB, `elevator=mq-deadline`, zram lz4 1.5x RAM, ext4 `noatime,commit=60,barrier=0`, overlay `metacopy=on` [5] | est. 10-30% boot/pull; mitigations alone 5-15% syscall-heavy [5] | Not implemented: adopt one at a time, phone-measured. iothread = device-model change, sandbox-test first. `cache=unsafe` still rejected (corruption on kill) |
 | 14 | `--iptables=false`/`bridge=none`, userland-proxy off | container start seconds (est.) | Rejected for now: breaks `-p` publishing / localhost semantics the app relies on |
+| 15 | Custom kernel + squashfs/overlay rootfs (Podroid model) | QEMU boot toward tens of seconds (est.; Podroid 33-44 s on their phones [5]) | Future: weeks, kernel pipeline + image format change. Stage-time our 330 s first (docs/COMPETITORS.md) |
 | — | QEMU `microvm` machine | n/a | x86-only machine type [4]; no aarch64 equivalent |
 | — | Firecracker / Cloud Hypervisor | n/a | Require KVM; unrooted phone has no `/dev/kvm` |
-| — | UML (User-Mode Linux) backend | faster than TCG for some workloads [1] | Future research: guest kernel as Android process; Docker-in-UML unproven here |
+| 16 | UML (User-Mode Linux) backend | Podroid measured ~2.5x boot, 2-4x CPU, no bare-container-start gain [1][5] | Spike candidate: arm64 UML is an out-of-tree port (zalexdev), experimental; phantom-process limit, not a sandbox, GPL kernel binary. Realistic route on author phone if AVF probe fails |
 
 Docker notes: overlay2 is the default storage driver on
 modern kernels — confirm with `docker info --format
@@ -184,6 +185,9 @@ https://blog.gntech.me/posts/2026-06-16-container-runtimes-runc-vs-crun-docker/
 https://www.mirantis.com/blog/mirantis-container-runtime-boosts-performance-with-support-for-crun/
 [4] QEMU microvm docs (i386 machine):
 https://github.com/qemu/qemu/blob/master/docs/system/i386/microvm.rst
+[5] Podroid performance/tuning + measurements; full competitor
+study incl. AVF probe design and author-device assessment:
+docs/COMPETITORS.md, https://extv.github.io/Podroid/guide/performance.html
 Alpine cloud image layout (kernels in /boot on rootfs, small
 ESP at /boot/efi): https://repos.pyro1121.com/p/alpine/alpine/cloud/alpine-cloud-images/blob/8cf9ac20a67bd17672e82adb09f45655f7c09233/CONFIGURATION.md
 
