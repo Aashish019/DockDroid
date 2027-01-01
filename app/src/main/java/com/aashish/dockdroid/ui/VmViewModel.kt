@@ -15,7 +15,9 @@ import com.aashish.dockdroid.vm.GuestDns
 import com.aashish.dockdroid.vm.InFlightActions
 import com.aashish.dockdroid.vm.PortForward
 import com.aashish.dockdroid.vm.PortForwardMessages
+import com.aashish.dockdroid.vm.AvfProbe
 import com.aashish.dockdroid.vm.PortForwardStore
+import com.aashish.dockdroid.vm.ServerSettings
 import com.aashish.dockdroid.vm.QemuVmService
 import com.aashish.dockdroid.vm.QmpClient
 import com.aashish.dockdroid.vm.SshKeyManager
@@ -86,6 +88,10 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         application.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
 
     init {
+        // Server-mode settings (persisted toggles).
+        VmRepository.update {
+            it.copy(serverSettings = loadServerSettings())
+        }
         // Restore saved user forwards: they apply at VM start via
         // boot-time hostfwd (the phone-proven path), so a forward
         // added while running — possibly served by the app TCP
@@ -100,6 +106,82 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         refreshSetup()
+        probeAvf()
+        maybeAutoStart()
+    }
+
+    private fun loadServerSettings(): ServerSettings = ServerSettings(
+        autoStartOnLaunch = prefs.getBoolean(
+            ServerSettings.PREF_AUTO_START, false,
+        ),
+        watchdogRestartVm = prefs.getBoolean(
+            ServerSettings.PREF_WATCHDOG_RESTART, false,
+        ),
+        qemuIoThread = prefs.getBoolean(
+            ServerSettings.PREF_QEMU_IOTHREAD, true,
+        ),
+        mitigationsOff = prefs.getBoolean(
+            ServerSettings.PREF_MITIGATIONS_OFF, true,
+        ),
+    )
+
+    /** Persist + publish a Server-mode toggle change. */
+    fun updateServerSettings(settings: ServerSettings) {
+        prefs.edit()
+            .putBoolean(
+                ServerSettings.PREF_AUTO_START,
+                settings.autoStartOnLaunch,
+            )
+            .putBoolean(
+                ServerSettings.PREF_WATCHDOG_RESTART,
+                settings.watchdogRestartVm,
+            )
+            .putBoolean(
+                ServerSettings.PREF_QEMU_IOTHREAD,
+                settings.qemuIoThread,
+            )
+            .putBoolean(
+                ServerSettings.PREF_MITIGATIONS_OFF,
+                settings.mitigationsOff,
+            )
+            .apply()
+        VmRepository.update { it.copy(serverSettings = settings) }
+    }
+
+    /**
+     * AVF capability probe (detection only): Dashboard line +
+     * Logs detail with grant commands when applicable. Runs
+     * off the main thread; getCapabilities may block.
+     */
+    private fun probeAvf() {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                AvfProbe.probe(getApplication())
+            }
+            VmRepository.update { it.copy(avfSummary = result.summary) }
+            result.detailLines(
+                getApplication<Application>().packageName,
+            ).forEach { VmRepository.appendLog(it) }
+        }
+    }
+
+    /**
+     * Server mode: start the VM on app launch when enabled.
+     * Once per process, only when setup is complete and the
+     * VM is stopped; resumes the snapshot when one exists so
+     * the server is back in under a minute.
+     */
+    private fun maybeAutoStart() {
+        if (!state.value.serverSettings.autoStartOnLaunch) return
+        if (!autoStartAttempted.compareAndSet(false, true)) return
+        if (state.value.isRunning || !state.value.setup.canStart) return
+        VmRepository.appendLog(
+            "Server mode: auto-starting VM on app launch" +
+                if (state.value.snapshotAvailable) {
+                    " (resuming snapshot)."
+                } else " (cold boot)."
+        )
+        if (state.value.snapshotAvailable) resumeSnapshot() else startVm()
     }
 
     private fun persistForwards() {
@@ -525,7 +607,11 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         addPortForward(guestPort, guestPort)
     }
 
-    fun addPortForward(hostPort: Int, guestPort: Int) {
+    fun addPortForward(
+        hostPort: Int,
+        guestPort: Int,
+        exposeLan: Boolean = false,
+    ) {
         if (hostPort !in 1024..65535 || guestPort !in 1..65535) {
             _snackbar.value = "Host port must be 1024–65535, guest port 1–65535."
             return
@@ -534,14 +620,18 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             _snackbar.value = "Host port $hostPort is already forwarded."
             return
         }
-        val forward = PortForward(hostPort, guestPort)
+        val forward = PortForward(
+            hostPort, guestPort, exposeLan = exposeLan,
+        )
         if (!tryBegin("port:add:$hostPort", "Adding forward $hostPort")) return
         viewModelScope.launch {
             try {
                 var applied = forward
                 var message: String
                 if (!state.value.isRunning) {
-                    message = "Saved. It will apply next time the VM starts."
+                    message = "Saved. It will apply next time " +
+                        "the VM starts." +
+                        PortForwardMessages.lanSuffix(exposeLan)
                 } else {
                     // 1) Dynamic QMP hostfwd_add (both spellings).
                     // This failed on the phone 2027-01-01 with
@@ -563,7 +653,8 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                         e
                     }
                     message = if (qmpError == null) {
-                        "Forwarding $hostPort → guest $guestPort"
+                        "Forwarding $hostPort → guest $guestPort" +
+                            PortForwardMessages.lanSuffix(exposeLan)
                     } else {
                         // 2) App-side TCP proxy via SSH direct-tcpip:
                         // works now, no reboot, no QEMU cooperation.
@@ -597,6 +688,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                             // read as target test-channel success.
                             PortForwardMessages.proxyForwarding(
                                 hostPort, guestPort, verified,
+                                exposeLan,
                             )
                         } catch (e: Exception) {
                             // 3) Save for next VM start: boot-time
@@ -610,6 +702,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             PortForwardMessages.savedForNextStart(
                                 hostPort, guestPort, e.message,
+                                exposeLan,
                             )
                         }
                     }
@@ -824,6 +917,10 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        /** Auto-start fires once per app process. */
+        private val autoStartAttempted =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         private const val PREFS_NAME = "dockdroid"
         private const val PREF_FORWARDS = "port_forwards"
     }

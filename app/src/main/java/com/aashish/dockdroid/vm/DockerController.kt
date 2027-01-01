@@ -270,6 +270,33 @@ class DockerController(
     }
 
     /**
+     * Append mitigations=off to the guest kernel cmdline
+     * (Limine/GRUB) on images built before provision baked
+     * it in. Idempotent, once per boot; applies from next
+     * cold boot. See GuestKernelCmdline.
+     */
+    suspend fun healKernelCmdlineIfNeeded(): GuestKernelCmdline.Outcome {
+        if (kernelCmdlineHealDone.get()) {
+            return GuestKernelCmdline.Outcome.OK
+        }
+        val result = exec(
+            GuestKernelCmdline.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest kernel cmdline check/heal",
+            firstCommandAllowance = false,
+        )
+        val outcome = GuestKernelCmdline.outcome(result.stdout)
+        if (!result.ok || outcome == GuestKernelCmdline.Outcome.UNKNOWN) {
+            throw SshException(
+                "guest kernel cmdline heal failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        kernelCmdlineHealDone.set(true)
+        return outcome
+    }
+
+    /**
      * Write tuned /etc/docker/daemon.json if absent (parallel
      * layer downloads, local log driver, live-restore).
      * Applies next boot; never restarts dockerd at READY
@@ -296,10 +323,12 @@ class DockerController(
     }
 
     /** True when SSH answers and Docker daemon is up inside the guest. */
-    suspend fun isDockerReady(): Boolean = try {
+    suspend fun isDockerReady(
+        timeoutMs: Int = DockerTimeouts.READY_PROBE_MS,
+    ): Boolean = try {
         exec(
             "docker info --format '{{.ServerVersion}}'",
-            timeoutMs = DockerTimeouts.READY_PROBE_MS,
+            timeoutMs = timeoutMs,
             operation = "Docker readiness check",
             // Must not consume the first-command allowance: READY is
             // only reached after this succeeds.
@@ -707,6 +736,10 @@ class DockerController(
         private val dockerDaemonHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /** Kernel cmdline heal (GuestKernelCmdline), once per boot. */
+        private val kernelCmdlineHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         /**
          * Shared SSH session for app-proxy direct-tcpip channels
          * (openDirectTcpIp). Shared across controller instances
@@ -745,6 +778,7 @@ class DockerController(
             sshForwardingHealDone.set(false)
             grubTimeoutHealDone.set(false)
             dockerDaemonHealDone.set(false)
+            kernelCmdlineHealDone.set(false)
             closeSharedForwardSession()
         }
 
@@ -780,7 +814,11 @@ class DockerController(
                 }
                 DockerNetworkMode.HOST -> " --network=host"
             }
-            return "docker run -d --name ${shellQuote(safeName)}$net ${shellQuote(safeImage)}"
+            // Server mode: containers must come back after a
+            // guest/VM restart without manual starts.
+            return "docker run -d --restart unless-stopped " +
+                "--name ${shellQuote(safeName)}$net " +
+                shellQuote(safeImage)
         }
 
         private val CONTAINER_REF = Regex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")

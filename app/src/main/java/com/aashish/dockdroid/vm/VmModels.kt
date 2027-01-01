@@ -48,6 +48,10 @@ data class VmConfig(
      * docs/SPEED.md.
      */
     val directKernelBoot: Boolean = false,
+    /** Dedicated QEMU iothread for virtio-blk (ServerSettings). */
+    val useIoThread: Boolean = true,
+    /** Append mitigations=off to guest kernel cmdline. */
+    val mitigationsOff: Boolean = true,
     // Cmdline from the guest image's limine.conf (verified
     // 2027-01-01), minus initrd= (QEMU -initrd supplies it)
     // and the cloud serial autodetect. root=LABEL=/ matches
@@ -163,13 +167,27 @@ data class PortForward(
      * never persisted.
      */
     val viaProxy: Boolean = false,
+    /**
+     * Server mode: bind 0.0.0.0 instead of 127.0.0.1 so other
+     * LAN devices can reach this guest port via the phone IP.
+     * Explicit per-forward opt-in, default off; built-in
+     * SSH/web forwards can never be LAN-exposed. Anyone on the
+     * LAN can then reach the service — see docs/SERVER.md.
+     */
+    val exposeLan: Boolean = false,
 ) {
+    /** Host bind address for hostfwd/proxy. */
+    val bindAddress: String get() = if (exposeLan) "0.0.0.0" else "127.0.0.1"
+
     init {
         // These values end up in QEMU/HMP command strings; keep them sane
         // at construction so no caller can smuggle in extra syntax.
         require(hostPort in 1..65535) { "hostPort out of range: $hostPort" }
         require(guestPort in 1..65535) { "guestPort out of range: $guestPort" }
         require(protocol == "tcp" || protocol == "udp") { "protocol must be tcp or udp" }
+        require(!builtIn || !exposeLan) {
+            "built-in forwards stay loopback-only"
+        }
     }
 }
 
@@ -180,20 +198,25 @@ data class PortForward(
  * proven on the phone (dynamic hostfwd_add was blocked by our
  * QmpClient soTimeout bug until 2027-01-01; see
  * PortForward.viaProxy). Pure, unit-tested. Format:
- * "hostPort:guestPort:protocol" entries joined by commas.
+ * "hostPort:guestPort:protocol[:lan]" entries joined by
+ * commas (":lan" = LAN-exposed; old 3-field entries decode as
+ * loopback-only).
  * Built-ins and the runtime viaProxy flag are never stored.
  */
 object PortForwardStore {
     fun encode(forwards: List<PortForward>): String =
         forwards.filter { !it.builtIn }
-            .joinToString(",") { "${it.hostPort}:${it.guestPort}:${it.protocol}" }
+            .joinToString(",") {
+                "${it.hostPort}:${it.guestPort}:${it.protocol}" +
+                    if (it.exposeLan) ":lan" else ""
+            }
 
     fun decode(encoded: String?): List<PortForward> {
         if (encoded.isNullOrBlank()) return emptyList()
         val seen = mutableSetOf<Int>()
         return encoded.split(",").mapNotNull { entry ->
             val parts = entry.trim().split(":")
-            if (parts.size != 3) return@mapNotNull null
+            if (parts.size !in 3..4) return@mapNotNull null
             val host = parts[0].toIntOrNull() ?: return@mapNotNull null
             val guest = parts[1].toIntOrNull() ?: return@mapNotNull null
             val protocol = parts[2]
@@ -203,8 +226,13 @@ object PortForwardStore {
             if (protocol != "tcp" && protocol != "udp") {
                 return@mapNotNull null
             }
+            val exposeLan = when {
+                parts.size == 3 -> false
+                parts[3] == "lan" -> true
+                else -> return@mapNotNull null
+            }
             if (!seen.add(host)) return@mapNotNull null
-            PortForward(host, guest, protocol)
+            PortForward(host, guest, protocol, exposeLan = exposeLan)
         }
     }
 }
@@ -282,6 +310,10 @@ data class VmUiState(
      * double taps.
      */
     val busyActions: Map<String, BusyAction> = emptyMap(),
+    /** Server-mode toggles (persisted; see ServerSettings). */
+    val serverSettings: ServerSettings = ServerSettings.DEFAULT,
+    /** AVF probe one-liner for Dashboard (null until probed). */
+    val avfSummary: String? = null,
 ) {
     /** Any mutating container/image action or deploy running. */
     val containerActionBusy: Boolean

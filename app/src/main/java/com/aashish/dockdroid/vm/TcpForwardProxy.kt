@@ -9,7 +9,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * App-side TCP port forward: the app binds 127.0.0.1:[hostPort]
+ * App-side TCP port forward: the app binds the forward's
+ * bindAddress:[hostPort] (127.0.0.1, or 0.0.0.0 for a
+ * LAN-opted-in server forward)
  * itself and relays each connection to a guest port through an
  * SSH direct-tcpip tunnel (DockerController.openDirectTcpIp).
  *
@@ -50,7 +52,8 @@ class TcpForwardProxy(
     val isRunning: Boolean get() = running.get()
 
     /**
-     * Bind 127.0.0.1:[PortForward.hostPort] and start accepting.
+     * Bind [PortForward.bindAddress]:[PortForward.hostPort]
+     * and start accepting.
      * Throws on bind failure (e.g. another app holds the port) —
      * caller then saves the forward for next VM start instead.
      */
@@ -62,7 +65,7 @@ class TcpForwardProxy(
             val socket = ServerSocket(
                 forward.hostPort,
                 BACKLOG,
-                InetAddress.getByName("127.0.0.1"),
+                InetAddress.getByName(forward.bindAddress),
             )
             server = socket
         } catch (e: Exception) {
@@ -70,7 +73,7 @@ class TcpForwardProxy(
             throw e
         }
         log(
-            "TCP proxy listening on 127.0.0.1:${forward.hostPort} -> " +
+            "TCP proxy listening on ${forward.bindAddress}:${forward.hostPort} -> " +
                 "guest 127.0.0.1:${forward.guestPort} via SSH"
         )
         // Explicit thread (not the pool): the accept loop must be

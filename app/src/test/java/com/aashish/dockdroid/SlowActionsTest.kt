@@ -122,13 +122,13 @@ class SlowActionsTest {
     @Test
     fun `deploy command bridge publishes ports`() {
         assertEquals(
-            "docker run -d --name 'nginx' -p 8080:80 'nginx:alpine'",
+            "docker run -d --restart unless-stopped --name 'nginx' -p 8080:80 'nginx:alpine'",
             DockerController.buildDeployCommand(
                 "nginx:alpine", "nginx", 8080, 80, DockerNetworkMode.BRIDGE,
             ),
         )
         assertEquals(
-            "docker run -d --name 'job' 'hello-world'",
+            "docker run -d --restart unless-stopped --name 'job' 'hello-world'",
             DockerController.buildDeployCommand("hello-world", "job"),
         )
     }
@@ -139,7 +139,7 @@ class SlowActionsTest {
             "nginx:alpine", "nginx", 8080, 80, DockerNetworkMode.HOST,
         )
         assertEquals(
-            "docker run -d --name 'nginx' --network=host 'nginx:alpine'",
+            "docker run -d --restart unless-stopped --name 'nginx' --network=host 'nginx:alpine'",
             cmd,
         )
         assertFalse(cmd.contains("-p "))

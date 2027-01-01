@@ -305,6 +305,27 @@ for f in /boot/limine/limine.conf /boot/efi/limine/limine.conf /efi/limine/limin
   sed -i 's/^timeout:.*/timeout: 1/' "$f"
   echo "Limine menu timeout set to 1s ($f)"
 done
+# mitigations=off: under TCG the guest ISA is emulated, so
+# speculative-execution mitigations cost cycles and protect
+# against a channel that does not exist (Podroid reports
+# 5-15% syscall-heavy; unmeasured on DockDroid yet). Append
+# to existing cmdline/linux lines only, idempotently. The
+# app heals the same onto old images at READY
+# (GuestKernelCmdline) and can be toggled in Server mode.
+for f in /boot/limine/limine.conf /boot/efi/limine/limine.conf /efi/limine/limine.conf; do
+  [ -f "$f" ] || continue
+  if grep -qs '^[[:space:]]*cmdline:' "$f" && ! grep -qs 'mitigations=off' "$f"; then
+    sed -i '/^[[:space:]]*cmdline:/s/$/ mitigations=off/' "$f"
+    echo "mitigations=off appended to Limine cmdline ($f)"
+  fi
+done
+for f in /boot/grub/grub.cfg /boot/grub.cfg /boot/efi/EFI/*/grub.cfg /boot/EFI/*/grub.cfg /efi/EFI/*/grub.cfg; do
+  [ -f "$f" ] || continue
+  if grep -qs '^[[:space:]]*linux' "$f" && ! grep -qs 'mitigations=off' "$f"; then
+    sed -i '/^[[:space:]]*linux/s/$/ mitigations=off/' "$f"
+    echo "mitigations=off appended to GRUB linux lines ($f)"
+  fi
+done
 
 # --- Services ------------------------------------------------------------------
 # networking must also be in boot: the tiny cloud image only enables

@@ -199,33 +199,35 @@ class QmpClient(
 
         /**
          * HMP commands for dynamic forwards. Pure helpers, unit-tested.
-         * The host side binds 127.0.0.1 explicitly — an unqualified
-         * hostfwd listens on ALL interfaces and would expose the guest
-         * port to the LAN. Must match the boot-time forwards in
-         * [QemuCommand], or hostfwd_remove will not find the rule.
+         * The host side binds the forward's explicit bindAddress
+         * (127.0.0.1, or 0.0.0.0 only for a LAN-opted-in server
+         * forward) — an unqualified hostfwd would also listen on
+         * ALL interfaces, silently. Must match the boot-time
+         * forwards in [QemuCommand], or hostfwd_remove will not
+         * find the rule.
          */
         /** Guest DHCP address on the slirp network (10.0.2.15). */
         const val GUEST_ADDRESS = "10.0.2.15"
 
         fun hostFwdAddCommand(forward: PortForward): String =
-            "hostfwd_add net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}-:${forward.guestPort}"
+            "hostfwd_add net0 ${forward.protocol}:${forward.bindAddress}:${forward.hostPort}-:${forward.guestPort}"
 
         /**
          * Spellings tried for a dynamic add, in order: implicit
          * guest address (same as boot-time hostfwd), then explicit
-         * guest 10.0.2.15. Both bind 127.0.0.1 only — a no-host-
-         * address variant would listen on all interfaces and
-         * expose the guest to the LAN, so it is never tried.
+         * guest 10.0.2.15. Both carry the explicit bindAddress —
+         * a no-host-address variant would listen on all
+         * interfaces silently, so it is never tried.
          * Both spellings verified against desktop QEMU 8.2.2.
          */
         fun hostFwdAddCommands(forward: PortForward): List<String> = listOf(
             hostFwdAddCommand(forward),
-            "hostfwd_add net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}" +
+            "hostfwd_add net0 ${forward.protocol}:${forward.bindAddress}:${forward.hostPort}" +
                 "-$GUEST_ADDRESS:${forward.guestPort}",
         )
 
         fun hostFwdRemoveCommand(forward: PortForward): String =
-            "hostfwd_remove net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}"
+            "hostfwd_remove net0 ${forward.protocol}:${forward.bindAddress}:${forward.hostPort}"
 
         /**
          * HMP has no structured errors, and add/remove report success

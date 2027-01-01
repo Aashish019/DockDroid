@@ -49,7 +49,8 @@ object PortForwardMessages {
         hostPort: Int,
         guestPort: Int,
         verification: ProxyForwardVerification,
-    ): String = when (verification) {
+        exposeLan: Boolean = false,
+    ): String = (when (verification) {
         is ProxyForwardVerification.TargetListening ->
             "Forwarding $hostPort → guest $guestPort " +
                 "(app proxy, test channel OK; QEMU " +
@@ -59,15 +60,24 @@ object PortForwardMessages {
                 "but nothing is listening on guest port " +
                 "$guestPort yet (app proxy; it will work " +
                 "once the service starts)"
-    }
+    }) + lanSuffix(exposeLan)
+
+    /** LAN warning suffix for server-mode forwards. Pure. */
+    fun lanSuffix(exposeLan: Boolean): String =
+        if (exposeLan) {
+            " LAN-exposed: reachable from other devices " +
+                "on your network via the phone IP."
+        } else ""
 
     /** Proxy/heal failed: forward saved for boot-time hostfwd. */
     fun savedForNextStart(
         hostPort: Int,
         guestPort: Int,
         errorMessage: String?,
+        exposeLan: Boolean = false,
     ): String =
         "Saved $hostPort → guest $guestPort. " +
             "It will apply next time the VM starts " +
-            "(app proxy failed: $errorMessage)"
+            "(app proxy failed: $errorMessage)" +
+            lanSuffix(exposeLan)
 }

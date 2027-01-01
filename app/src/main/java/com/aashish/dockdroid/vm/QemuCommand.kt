@@ -20,9 +20,12 @@ import java.io.File
  *   to emulate than `max` with all its features (pointer auth etc.).
  *   KVM keeps `-cpu host` — there the real CPU executes the guest.
  * - User-mode networking (slirp) needs no root and gives us hostfwd, at the
- *   cost of NAT-only networking for the guest. Every hostfwd binds
- *   127.0.0.1 ONLY: an unqualified hostfwd listens on all interfaces, which
- *   would expose guest SSH/Docker ports to the whole LAN.
+ *   cost of NAT-only networking for the guest. Hostfwds bind
+ *   127.0.0.1 by default; only a user forward explicitly marked
+ *   exposeLan (server mode, per-forward opt-in) binds 0.0.0.0.
+ *   Built-in SSH/web forwards are always loopback. An
+ *   unqualified hostfwd also listens on all interfaces, so the
+ *   bind address is always spelled out.
  * - Guest DNS: DHCP offers slirp's forwarder 10.0.2.3 (dns= cannot
  *   be 10.0.2.2 — QEMU rejects "DNS must be different from host",
  *   verified). Both 1.1.1.1 and unpatched 10.0.2.3 timed out on
@@ -41,9 +44,16 @@ import java.io.File
  *   is documented as applying with menu=on — harmless either
  *   way, and it guarantees no firmware prompt wait). The GRUB
  *   menu countdown is trimmed separately (GuestGrubTimeout).
- *   tb-size=256 enlarges the translation-block
- *   cache (RAM tradeoff: QEMU RSS was already 2573 MB with a
- *   2048 MB guest). cache=writeback already on. aio=native/
+ *   tb-size enlarges the translation-block cache: 512 at
+ *   >=2048 MB guest RAM, else 256 (Podroid parity;
+ *   docs/COMPETITORS.md — RAM tradeoff: QEMU RSS was already
+ *   2573 MB with a 2048 MB guest, so phone-measure).
+ *   Per-disk iothread (VmConfig.useIoThread, default on):
+ *   dedicated virtio-blk I/O thread, Podroid's "largest
+ *   single win for image pull/extraction"; syntax verified
+ *   on desktop QEMU 8.2.2, and the service retries once
+ *   without it if QEMU exits early. cache=writeback already
+ *   on. aio=native/
  *   io_uring are not supported in the Termux build (checked), so
  *   aio stays default threads. discard=unmap deliberately not
  *   set: space reclamation, not speed, and host-fs dependent.
@@ -92,6 +102,9 @@ object QemuCommand {
         )
     }
 
+    /** TCG translation-block cache size for guest RAM. Pure. */
+    fun tbSizeMb(ramMb: Int): Int = if (ramMb >= 2048) 512 else 256
+
     fun build(
         paths: VmPaths,
         config: VmConfig = VmConfig.DEFAULT,
@@ -110,7 +123,7 @@ object QemuCommand {
                 ",guestfwd=tcp:${GuestDns.GUESTFWD_DNS}:53" +
                 "-tcp:127.0.0.1:${DnsProxyServer.GUESTFWD_TCP_PORT}")
             forwards.forEach { f ->
-                append(",hostfwd=${f.protocol}:127.0.0.1:${f.hostPort}-:${f.guestPort}")
+                append(",hostfwd=${f.protocol}:${f.bindAddress}:${f.hostPort}-:${f.guestPort}")
             }
         }
 
@@ -123,7 +136,12 @@ object QemuCommand {
                 addAll(listOf("-accel", "kvm"))
                 addAll(listOf("-cpu", "host"))
             } else {
-                addAll(listOf("-accel", "tcg,thread=multi,tb-size=256"))
+                addAll(
+                    listOf(
+                        "-accel",
+                        "tcg,thread=multi,tb-size=${tbSizeMb(config.ramMb)}",
+                    )
+                )
                 // cortex-a72, not max: ~40% faster cached hello-world
                 // on the author's phone (30.7s vs 50s at 2 vCPUs).
                 addAll(listOf("-cpu", "cortex-a72"))
@@ -139,7 +157,14 @@ object QemuCommand {
             if (directKernel) {
                 addAll(listOf("-kernel", paths.kernel.absolutePath))
                 addAll(listOf("-initrd", paths.initrd.absolutePath))
-                addAll(listOf("-append", config.kernelAppend))
+                addAll(
+                    listOf(
+                        "-append",
+                        GuestKernelCmdline.withMitigations(
+                            config.kernelAppend, config.mitigationsOff,
+                        ),
+                    )
+                )
             } else if (paths.firmware.exists()) {
                 // The aarch64 `virt` machine has no built-in firmware:
                 // without UEFI (edk2) it cannot boot from the disk.
@@ -154,12 +179,33 @@ object QemuCommand {
             // Entropy for the guest (SSH host keys, TLS) — without it a
             // headless guest can stall waiting for randomness.
             addAll(listOf("-device", "virtio-rng-pci,romfile="))
-            addAll(
-                listOf(
-                    "-drive",
-                    "file=${paths.diskImage.absolutePath},if=virtio,cache=writeback,format=qcow2",
+            if (config.useIoThread) {
+                // Dedicated I/O thread for the disk (see header).
+                addAll(listOf("-object", "iothread,id=iothread0"))
+                addAll(
+                    listOf(
+                        "-drive",
+                        "file=${paths.diskImage.absolutePath}," +
+                            "if=none,id=drive0,cache=writeback," +
+                            "format=qcow2,aio=threads",
+                    )
                 )
-            )
+                addAll(
+                    listOf(
+                        "-device",
+                        "virtio-blk-pci,drive=drive0," +
+                            "iothread=iothread0,romfile=",
+                    )
+                )
+            } else {
+                addAll(
+                    listOf(
+                        "-drive",
+                        "file=${paths.diskImage.absolutePath}," +
+                            "if=virtio,cache=writeback,format=qcow2",
+                    )
+                )
+            }
             addAll(listOf("-netdev", netdev))
             addAll(listOf("-device", "virtio-net-pci,netdev=net0,romfile="))
             // SSH public key for the guest (image itself is key-free).

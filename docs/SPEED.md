@@ -55,10 +55,21 @@ Implemented:
   `-loadvm` fails, the app falls back to one cold boot and logs it.
   Explicit button only, never automatic. Marker is deleted when a
   fresh guest image is provisioned.
-- `-cpu cortex-a72 -smp 2` (measured fastest), `tb-size=256`
-  translation cache, `cache=writeback`, virtio-rng (no entropy
-  stall), readiness poll backoff capped at 15 s so READY is
-  detected within one interval of Docker answering.
+- `-cpu cortex-a72 -smp 2` (measured fastest), `tb-size=512`
+  at >=2048 MB guest RAM (256 below; Podroid parity, RAM
+  tradeoff — phone-measure), per-disk QEMU **iothread**
+  (Server-mode toggle, default on, early-exit fallback to
+  no-iothread), guest **`mitigations=off`** (toggle, heal +
+  provision + direct-kernel append; Podroid reports 5-15%
+  syscall-heavy, unmeasured here), `cache=writeback`,
+  virtio-rng (no entropy stall), readiness poll backoff
+  capped at 15 s so READY is detected within one interval
+  of Docker answering.
+- Boot stage timing in Logs (`[boot +12.3s] …` firmware /
+  bootloader / kernel / initramfs / OpenRC / sshd / dockerd
+  / READY) so the ~330 s cold boot can be split by stage
+  on the phone before further tuning. See docs/SERVER.md
+  for server-mode features built on this.
 - `-boot menu=off,splash-time=0`: asks firmware for no
   interactive boot menu/splash pause (syntax per QEMU docs).
   Honest caveat: splash-time is documented as applying with

@@ -1,0 +1,187 @@
+package com.aashish.dockdroid.vm
+
+/**
+ * Server-mode settings: DockDroid's main goal is a fast phone
+ * server (real Docker, which Termux cannot provide), so the
+ * always-on behaviours are explicit, persisted toggles rather
+ * than hidden defaults.
+ *
+ * Defaults are deliberately conservative:
+ * - LAN exposure is per-forward opt-in (see [PortForward.exposeLan]),
+ *   never a global switch, and built-in SSH/web forwards stay
+ *   loopback-only.
+ * - Auto-start and watchdog VM restart are OFF until the user
+ *   asks for an unattended server.
+ * - QEMU iothread and guest `mitigations=off` are ON (speed
+ *   measures from docs/COMPETITORS.md) but toggleable for
+ *   phone A/B measurement and as an escape hatch.
+ */
+data class ServerSettings(
+    /** Start (or snapshot-resume) the VM when the app launches. */
+    val autoStartOnLaunch: Boolean = false,
+    /**
+     * Restart the whole VM after repeated Docker watchdog probe
+     * failures. Default off: a restart is disruptive (containers
+     * restore from snapshot/boot state), so logging-only is the
+     * safe default.
+     */
+    val watchdogRestartVm: Boolean = false,
+    /** Dedicated QEMU iothread for virtio-blk (pull/extraction). */
+    val qemuIoThread: Boolean = true,
+    /**
+     * Append `mitigations=off` to the guest kernel cmdline.
+     * Under TCG the guest ISA is emulated, so speculative-
+     * execution mitigations buy nothing; Podroid reports
+     * 5-15% on syscall-heavy work (their measurement, not ours).
+     */
+    val mitigationsOff: Boolean = true,
+) {
+    companion object {
+        val DEFAULT = ServerSettings()
+
+        // SharedPreferences keys (same "dockdroid" prefs file the
+        // ViewModel already uses for saved port forwards; the
+        // service reads them directly at VM start).
+        const val PREF_AUTO_START = "server_auto_start"
+        const val PREF_WATCHDOG_RESTART = "server_watchdog_restart"
+        const val PREF_QEMU_IOTHREAD = "server_qemu_iothread"
+        const val PREF_MITIGATIONS_OFF = "server_mitigations_off"
+    }
+}
+
+/**
+ * Docker watchdog decision logic. Pure so the threshold /
+ * reset / restart behaviour is unit-testable without a guest.
+ *
+ * The service probes `docker info` periodically after READY.
+ * One failure proves nothing under TCG (a heavy pull can starve
+ * dockerd for a while), so only [FAILURE_THRESHOLD] consecutive
+ * failures count as "Docker unresponsive". A single success
+ * resets the counter.
+ */
+class WatchdogPolicy(
+    private val failureThreshold: Int = FAILURE_THRESHOLD,
+) {
+    enum class Decision {
+        /** Probe succeeded (or counter reset); nothing to do. */
+        OK,
+
+        /** Failed, but below threshold; log and keep watching. */
+        LOG_FAILURE,
+
+        /** Threshold reached; log loudly, do not restart. */
+        LOG_UNRESPONSIVE,
+
+        /** Threshold reached and restart toggle is on. */
+        RESTART_VM,
+    }
+
+    var consecutiveFailures: Int = 0
+        private set
+
+    fun onProbe(success: Boolean, restartEnabled: Boolean): Decision {
+        if (success) {
+            consecutiveFailures = 0
+            return Decision.OK
+        }
+        consecutiveFailures++
+        return when {
+            consecutiveFailures < failureThreshold -> Decision.LOG_FAILURE
+            restartEnabled -> Decision.RESTART_VM
+            else -> Decision.LOG_UNRESPONSIVE
+        }
+    }
+
+    fun reset() {
+        consecutiveFailures = 0
+    }
+
+    companion object {
+        /** 3 probes at the service interval (~60 s) ≈ 3 minutes. */
+        const val FAILURE_THRESHOLD = 3
+        const val PROBE_INTERVAL_MS = 60_000L
+
+        /**
+         * Per-probe budget. Generous because dockerd under TCG
+         * can be slow while busy; still bounded so a wedged
+         * guest is detected in minutes, not tens of minutes.
+         */
+        const val PROBE_TIMEOUT_MS = 90_000
+    }
+}
+
+/**
+ * Cold-boot stage timing for the Logs tab.
+ *
+ * Podroid's QEMU boot-to-ready is 33-44 s vs our ~330 s
+ * (docs/COMPETITORS.md); before optimising blindly we need to
+ * know where our time goes. The service feeds every serial
+ * console line through [classify]; the first line matching a
+ * stage emits one `[boot +12.3s] stage` log line. Stages are
+ * deliberately coarse (firmware / bootloader / kernel /
+ * initramfs / OpenRC / sshd / dockerd / READY) and matching is
+ * substring-based on text the guest already prints, so this
+ * works on existing images with no guest changes.
+ */
+object BootStages {
+    enum class Stage(val label: String) {
+        QEMU_LAUNCH("QEMU launched"),
+        FIRMWARE("edk2 firmware"),
+        BOOTLOADER("bootloader (Limine/GRUB)"),
+        KERNEL("Linux kernel starting"),
+        INITRAMFS("initramfs / mounting root"),
+        OPENRC("OpenRC init"),
+        SSHD("sshd listening"),
+        DOCKERD("dockerd starting"),
+        READY("Docker READY"),
+    }
+
+    /** Stage a serial line belongs to, or null. Pure. */
+    fun classify(line: String): Stage? {
+        val l = line.lowercase()
+        return when {
+            "uefi firmware" in l || "bdsdxe" in l ||
+                "armtrnglib" in l || "tpm2" in l -> Stage.FIRMWARE
+            "limine" in l || "grub" in l ||
+                "loading boot" in l && "uefi" in l -> Stage.BOOTLOADER
+            "linux version" in l || "booting linux" in l ||
+                "kernel command line" in l -> Stage.KERNEL
+            "mounting root" in l || "switch_root" in l ||
+                "freeing initrd" in l || "run /init" in l -> Stage.INITRAMFS
+            "openrc" in l || "alpine init" in l ||
+                "loading boot drivers" in l -> Stage.OPENRC
+            "server listening on" in l && "22" in l ||
+                "starting sshd" in l -> Stage.SSHD
+            "dockerd" in l || "docker daemon" in l ||
+                "api listen" in l -> Stage.DOCKERD
+            else -> null
+        }
+    }
+
+    /** `[boot +123.4s] Docker READY` — one decimal, monotonic. */
+    fun format(stage: Stage, elapsedMs: Long): String {
+        val seconds = elapsedMs.coerceAtLeast(0) / 1000.0
+        return "[boot +${"%.1f".format(seconds)}s] ${stage.label}"
+    }
+}
+
+/**
+ * Stateful first-occurrence tracker for [BootStages]. The
+ * service owns one per VM start; [onLine] returns the log line
+ * to append when a stage is seen for the first time.
+ */
+class BootStageTracker(
+    private val startedAtMs: Long,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val seen = mutableSetOf<BootStages.Stage>()
+
+    @Synchronized
+    fun mark(stage: BootStages.Stage): String? {
+        if (!seen.add(stage)) return null
+        return BootStages.format(stage, nowMs() - startedAtMs)
+    }
+
+    fun onLine(line: String): String? =
+        BootStages.classify(line)?.let { mark(it) }
+}

@@ -52,6 +52,18 @@ class QemuVmService : Service() {
     private var startJob: Job? = null
     private var startedAtMs: Long = 0
     private var dnsProxy: DnsProxyServer? = null
+    private var watchdogJob: Job? = null
+
+    /** Cold-boot stage timing (BootStages), reset per start. */
+    @Volatile
+    private var bootStageTracker: BootStageTracker? = null
+
+    /** iothread early-exit fallback: retry once without it. */
+    @Volatile
+    private var ioThreadFallbackDone: Boolean = false
+
+    @Volatile
+    private var currentUseIoThread: Boolean = false
 
     /**
      * Set by stopVm(), cleared by startVm(). The start coroutine checks it
@@ -70,7 +82,34 @@ class QemuVmService : Service() {
     private var snapshotFallbackDone: Boolean = false
 
     private lateinit var paths: VmPaths
-    private val config = VmConfig.DEFAULT
+
+    /** Server-mode settings from prefs, read fresh per start. */
+    private fun serverSettings(): ServerSettings {
+        val prefs = getSharedPreferences("dockdroid", MODE_PRIVATE)
+        return ServerSettings(
+            autoStartOnLaunch = prefs.getBoolean(
+                ServerSettings.PREF_AUTO_START, false,
+            ),
+            watchdogRestartVm = prefs.getBoolean(
+                ServerSettings.PREF_WATCHDOG_RESTART, false,
+            ),
+            qemuIoThread = prefs.getBoolean(
+                ServerSettings.PREF_QEMU_IOTHREAD, true,
+            ),
+            mitigationsOff = prefs.getBoolean(
+                ServerSettings.PREF_MITIGATIONS_OFF, true,
+            ),
+        )
+    }
+
+    private fun effectiveConfig(): VmConfig {
+        val settings = serverSettings()
+        return VmConfig.DEFAULT.copy(
+            useIoThread = settings.qemuIoThread &&
+                !ioThreadFallbackDone,
+            mitigationsOff = settings.mitigationsOff,
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -103,7 +142,10 @@ class QemuVmService : Service() {
         super.onDestroy()
     }
 
-    private fun startVm(resume: Boolean = false) {
+    private fun startVm(
+        resume: Boolean = false,
+        ioThreadRetry: Boolean = false,
+    ) {
         if (qemuProcess?.isAlive == true || startJob?.isActive == true) return
         stopRequested = false
         // Resume only with a usable marker; otherwise cold boot and
@@ -126,6 +168,10 @@ class QemuVmService : Service() {
             VmRepository.update { it.copy(snapshotAvailable = false) }
         }
         if (!resume) snapshotFallbackDone = false
+        if (!ioThreadRetry) ioThreadFallbackDone = false
+        bootStageTracker = BootStageTracker(System.currentTimeMillis())
+        bootStageTracker?.mark(BootStages.Stage.QEMU_LAUNCH)
+            ?.let { appendLog(it) }
         // Fresh boot: the first user Docker command gets the extended
         // first-command-after-boot timeout budget again.
         DockerController.resetFirstCommandAllowance()
@@ -185,6 +231,8 @@ class QemuVmService : Service() {
                 // Port forwards saved while the VM was stopped apply now.
                 val extraForwards = VmRepository.state.value.portForwards
                     .filter { !it.builtIn }
+                val config = effectiveConfig()
+                currentUseIoThread = config.useIoThread
                 val command = QemuCommand.build(
                     paths, config, kvmAvailable = kvm, extraForwards = extraForwards,
                     sshPublicKey = sshPublicKey,
@@ -207,6 +255,7 @@ class QemuVmService : Service() {
                     cleanupAfterExit()
                     return@launch
                 }
+                startedAtMs = System.currentTimeMillis()
                 val process = ProcessBuilder(command)
                     .directory(paths.vmDir)
                     .redirectErrorStream(true)
@@ -229,7 +278,6 @@ class QemuVmService : Service() {
                     appendLog("Stop requested during QEMU launch; shutting down.")
                     return@launch
                 }
-                startedAtMs = System.currentTimeMillis()
                 VmRepository.update {
                     it.copy(
                         status = VmStatus.RUNNING,
@@ -255,7 +303,7 @@ class QemuVmService : Service() {
         }
     }
 
-    private suspend fun stopVm() {
+    private suspend fun stopVm(stopSelfAfter: Boolean = true) {
         stopRequested = true
         // If QEMU is still launching, wait for the start coroutine to
         // either abort (stopRequested check) or hand us a live process.
@@ -264,7 +312,7 @@ class QemuVmService : Service() {
         startJob?.join()
         val process = qemuProcess
         if (process == null || !process.isAlive) {
-            cleanupAfterExit()
+            cleanupAfterExit(stopSelfAfter)
             return
         }
         // The grace before destroy() depends on the guest state AND on
@@ -330,10 +378,10 @@ class QemuVmService : Service() {
             delay(3_000)
             if (process.isAlive) process.destroyForcibly()
         }
-        cleanupAfterExit()
+        cleanupAfterExit(stopSelfAfter)
     }
 
-    private fun cleanupAfterExit() {
+    private fun cleanupAfterExit(stopSelfAfter: Boolean = true) {
         dnsProxy?.stop()
         dnsProxy = null
         // App TCP proxies relay to the guest; with the VM gone
@@ -350,6 +398,14 @@ class QemuVmService : Service() {
         // VM gone: next boot's first command is cold again.
         DockerController.resetFirstCommandAllowance()
         statsJob?.cancel()
+        // Watchdog-initiated restart calls cleanup with
+        // stopSelfAfter=false from the watchdog coroutine
+        // itself; cancelling it here would abort the restart.
+        // The next READY replaces the watchdog job.
+        if (stopSelfAfter) {
+            watchdogJob?.cancel()
+            watchdogJob = null
+        }
         startJob = null
         qemuProcess = null
         releaseWakeLock()
@@ -364,8 +420,10 @@ class QemuVmService : Service() {
                 stats = VmStats(),
             )
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (stopSelfAfter) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     /** Phone's current system DNS servers (empty if unknown). */
@@ -418,7 +476,11 @@ class QemuVmService : Service() {
     private suspend fun captureOutput(process: Process) = withContext(Dispatchers.IO) {
         try {
             process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line -> appendLog(line) }
+                lines.forEach { line ->
+                    appendLog(line)
+                    bootStageTracker?.onLine(line)
+                        ?.let { appendLog(it) }
+                }
             }
         } catch (e: Exception) {
             // Stream closes when QEMU exits; that is expected.
@@ -513,6 +575,32 @@ class QemuVmService : Service() {
         val uptimeMs = if (startedAtMs > 0) {
             System.currentTimeMillis() - startedAtMs
         } else Long.MAX_VALUE
+        // iothread fallback: QEMU exited early with the
+        // iothread device model — retry once without it
+        // rather than leaving the user at ERROR. Syntax is
+        // verified on desktop QEMU, but the Termux build on
+        // the phone is the authority.
+        if (currentUseIoThread && !ioThreadFallbackDone &&
+            !stopRequested && exitCode != 0 &&
+            uptimeMs < IOTHREAD_FALLBACK_WINDOW_MS
+        ) {
+            ioThreadFallbackDone = true
+            appendLog(
+                "QEMU exited early with iothread enabled; " +
+                    "retrying once without iothread. " +
+                    "See Logs above for the QEMU error."
+            )
+            dnsProxy?.stop()
+            dnsProxy = null
+            qemuProcess = null
+            statsJob?.cancel()
+            watchdogJob?.cancel()
+            startJob = null
+            withContext(Dispatchers.Main) {
+                startVm(resume = resumeAttempted, ioThreadRetry = true)
+            }
+            return@withContext
+        }
         if (resumeAttempted && !snapshotFallbackDone && !stopRequested &&
             exitCode != 0 && uptimeMs < SNAPSHOT_FALLBACK_WINDOW_MS
         ) {
@@ -557,13 +645,16 @@ class QemuVmService : Service() {
      * FirstCommandTracker).
      */
     private suspend fun pollDockerReady() {
-        val docker = DockerController(paths, config)
+        val docker = DockerController(paths, effectiveConfig())
         var intervalMs = READY_POLL_INTERVAL_MS
         var slowBootNoted = false
         val deadlineForNote = System.currentTimeMillis() + SLOW_BOOT_NOTE_MS
         while (qemuProcess?.isAlive == true && !stopRequested) {
             if (docker.isDockerReady()) {
+                bootStageTracker?.mark(BootStages.Stage.READY)
+                    ?.let { appendLog(it) }
                 VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
+                startWatchdog(docker)
                 updateNotification("Alpine VM ready — Docker is up")
                 // Heal legacy guest DNS (1.1.1.1 pin baked into the
                 // guest-v1 image; timed out on the author's phone) to
@@ -636,6 +727,38 @@ class QemuVmService : Service() {
                             "Guest GRUB timeout heal failed: ${e.message}"
                         )
                     }
+                    // mitigations=off on the kernel cmdline
+                    // (next cold boot; ServerSettings toggle).
+                    if (serverSettings().mitigationsOff) {
+                        try {
+                            when (docker.healKernelCmdlineIfNeeded()) {
+                                GuestKernelCmdline.Outcome.HEALED ->
+                                    appendLog(
+                                        "Guest kernel cmdline healed: " +
+                                            "mitigations=off added " +
+                                            "(applies next cold boot; " +
+                                            "re-save snapshot after it)."
+                                    )
+                                GuestKernelCmdline.Outcome.OK ->
+                                    appendLog(
+                                        "Guest kernel cmdline ok " +
+                                            "(mitigations=off present)."
+                                    )
+                                GuestKernelCmdline.Outcome.NOT_FOUND ->
+                                    appendLog(
+                                        "Guest bootloader config not " +
+                                            "found; mitigations heal " +
+                                            "skipped."
+                                    )
+                                GuestKernelCmdline.Outcome.UNKNOWN -> Unit
+                            }
+                        } catch (e: Exception) {
+                            appendLog(
+                                "Guest kernel cmdline heal " +
+                                    "failed: ${e.message}"
+                            )
+                        }
+                    }
                     // Tuned daemon.json if absent (parallel pulls,
                     // local logs, live-restore); applies next
                     // boot, dockerd is not restarted here.
@@ -671,6 +794,82 @@ class QemuVmService : Service() {
             }
             delay(intervalMs)
             intervalMs = (intervalMs * 3 / 2).coerceAtMost(READY_POLL_MAX_INTERVAL_MS)
+        }
+    }
+
+    /**
+     * Server-mode Docker watchdog: probe dockerd every
+     * [WatchdogPolicy.PROBE_INTERVAL_MS] after READY. Failures
+     * are logged; only repeated consecutive failures count as
+     * unresponsive, and a whole-VM restart happens only when
+     * the user enabled it (default off). Restart resumes the
+     * snapshot when a usable marker exists, else cold-boots;
+     * containers with restart policies come back either way.
+     */
+    private fun startWatchdog(docker: DockerController) {
+        watchdogJob?.cancel()
+        val policy = WatchdogPolicy()
+        watchdogJob = scope.launch {
+            while (isActive && qemuProcess?.isAlive == true &&
+                !stopRequested
+            ) {
+                delay(WatchdogPolicy.PROBE_INTERVAL_MS)
+                if (qemuProcess?.isAlive != true || stopRequested) break
+                if (VmRepository.state.value.status != VmStatus.READY) {
+                    continue
+                }
+                val ok = docker.isDockerReady(
+                    WatchdogPolicy.PROBE_TIMEOUT_MS,
+                )
+                val restartEnabled =
+                    serverSettings().watchdogRestartVm
+                when (policy.onProbe(ok, restartEnabled)) {
+                    WatchdogPolicy.Decision.OK -> Unit
+                    WatchdogPolicy.Decision.LOG_FAILURE ->
+                        appendLog(
+                            "Watchdog: Docker probe failed " +
+                                "(${policy.consecutiveFailures}/" +
+                                "${WatchdogPolicy.FAILURE_THRESHOLD}); " +
+                                "still watching."
+                        )
+                    WatchdogPolicy.Decision.LOG_UNRESPONSIVE ->
+                        appendLog(
+                            "Watchdog: Docker unresponsive " +
+                                "(${policy.consecutiveFailures} " +
+                                "consecutive probe failures). " +
+                                "VM restart is off in Server " +
+                                "mode; not restarting."
+                        )
+                    WatchdogPolicy.Decision.RESTART_VM -> {
+                        appendLog(
+                            "Watchdog: Docker unresponsive " +
+                                "(${policy.consecutiveFailures} " +
+                                "consecutive probe failures); " +
+                                "restarting VM (Server mode " +
+                                "watchdog restart is on)."
+                        )
+                        policy.reset()
+                        val marker = try {
+                            if (paths.snapshotMarker.exists()) {
+                                Snapshot.decodeMarker(
+                                    paths.snapshotMarker.readText()
+                                )
+                            } else null
+                        } catch (e: Exception) {
+                            null
+                        }
+                        val resume = Snapshot.isMarkerUsable(
+                            marker, paths.diskImage.length(),
+                        )
+                        stopVm(stopSelfAfter = false)
+                        stopRequested = false
+                        withContext(Dispatchers.Main) {
+                            startVm(resume = resume)
+                        }
+                        return@launch
+                    }
+                }
+            }
         }
     }
 
@@ -832,6 +1031,8 @@ class QemuVmService : Service() {
         // -loadvm failure exits within seconds; a guest that ran
         // longer than this died for another reason, no fallback.
         private const val SNAPSHOT_FALLBACK_WINDOW_MS = 180_000L
+        // iothread device-model failure exits at startup.
+        private const val IOTHREAD_FALLBACK_WINDOW_MS = 60_000L
         private const val SLOW_BOOT_NOTE_MS = 5 * 60 * 1000L
         private const val MAX_LOG_TAIL_CHARS = 32_000
 

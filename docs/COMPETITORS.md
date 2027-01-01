@@ -23,11 +23,15 @@ what can DockDroid adopt?
   Fast start, weak isolation (no namespaces, shared ports/kernel).
   Not a route for DockDroid's "real Docker Engine" promise, but
   proof users value instant start and templates.
-- **Author device verdict (Moto Edge 60 Pro, Dimensity 8350
-  Extreme, Android 17): AVF non-protected VM support is
-  unlikely** (see assessment below). UML and QEMU/guest tuning
-  are the realistic speed routes for her phone; AVF is a
-  "support it if present" backend for other users' Pixels.
+- **Author device update (Moto Edge 60 Pro, Dimensity 8350
+  Extreme, Android 17): Developer options DOES show "Linux
+  development environment — (Experimental) Run Linux
+  terminal on Android" (author screenshot 2027-01-01,
+  toggle off), so AVF/pKVM is present despite the 8350
+  being below the reported 9400+ line.** Verdict pending
+  the in-app AVF probe: non-protected capability + the two
+  adb grants still to confirm. AVF priority is up; UML and
+  QEMU/guest tuning remain the fallback routes.
 - **Licence warning:** Podroid is GPL-2.0. Ideas and facts are
   fine to learn from; copying code, kernel config files, scripts
   or assets into DockDroid (MIT) would make the combined work
@@ -185,11 +189,13 @@ now Android 17 (author-reported).
   Android 14 [9], but OEM/SoC enablement decides; a phone
   updated to Android 17 does not gain a hypervisor its
   firmware/ROM didn't enable.
-- **Verdict: AVF on her phone is unlikely** (protected-only
-  or feature absent). Not impossible — Motorola/MediaTek
-  could enable it in the Android 17 build — so run the probe
-  below before writing it off. Even if present, custom-VM
-  use needs the two adb grants.
+- **Update 2027-01-01: the "Linux development
+  environment" toggle IS present** in Developer options
+  (author screenshot, toggle off), so Motorola/MediaTek
+  did enable AVF in the Android 17 build. Verdict pending
+  probe: non-protected capability and the two adb grants
+  still need confirming (in-app AvfProbe, Dashboard/Logs).
+  Custom-VM use needs those grants either way.
 - UML has no such gate (any arm64, no permission) and is
   therefore the realistic near-native-ish route for her
   phone, with phantom-process and sandbox caveats.
@@ -293,7 +299,7 @@ could add on top of the real VM later.
 | Direct kernel boot enable (assets already extracted/pinned) | sandbox 63 vs 79 s to SSH | days | Low-medium; phone-measure, keep edk2 fallback |
 | Lean guest (service audit, Dropbear?, no dockerd-wait redefinition of READY) | unknown, maybe large | days-weeks | Medium; don't break heals. Stage-time Logs first |
 | Custom kernel + squashfs/overlay rootfs (Podroid model) | boot toward tens of seconds (est.) | weeks | High: kernel build pipeline, config maintenance, image format change, update story. GPL kernel source obligations |
-| AVF backend | near-native (boot ~10 s, docker run ~0.85 s on Pixel 10 [5]) | weeks | Only Pixel 8+/D9400+/Exynos 2500 class; **author phone unlikely**; adb grants; crosvm config, vsock networking, raw disk conversion (qcow2→raw), no snapshot/savevm, no QMP. Support-if-present only |
+| AVF backend | near-native (boot ~10 s, docker run ~0.85 s on Pixel 10 [5]) | weeks | Pixel 8+/D9400+/Exynos 2500 class reported, **but author phone shows Linux dev toggle — probe pending**; adb grants; crosvm config, vsock networking, raw disk conversion (qcow2→raw), no snapshot/savevm, no QMP. Support-if-present only |
 | UML backend | 2-4x CPU, ~2.5x boot [4] | weeks | Experimental arm64 port [12]; phantom-process limit; not a sandbox; GPL kernel binary; passt networking; same-disk fallback design needed |
 | proot mode | instant | weeks | Breaks real-Docker promise; separate product. Skip |
 
@@ -358,7 +364,9 @@ process warning are must-haves, per Podroid experience [8].
 8. Custom kernel/squashfs rootfs: revisit after 2-5 data.
 
 Questions for author: confirm Android 17 build; does
-Developer options show "Linux development environment"?
+Developer options "Linux development environment" toggle:
+YES, present (author screenshot 2027-01-01, off). Remaining:
+AVF probe verdict (non-protected? grants?).
 Can she run the two adb checks (feature + hypervisor props)?
 RAM variant of her Edge 60 Pro (8/12/16 GB) for tb-size/zram
 sizing?

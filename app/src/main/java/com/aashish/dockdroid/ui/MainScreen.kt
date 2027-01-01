@@ -263,6 +263,8 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
             }
         }
 
+        ServerModeCard(state, vm)
+
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Setup checklist", style = MaterialTheme.typography.titleMedium)
@@ -332,6 +334,110 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Server mode: phone-as-server toggles. LAN exposure is
+ * per-forward in the Ports tab (never global, built-ins stay
+ * loopback); here are auto-start, watchdog restart, and the
+ * speed toggles, plus the AVF probe verdict.
+ */
+@Composable
+private fun ServerModeCard(state: VmUiState, vm: VmViewModel) {
+    val settings = state.serverSettings
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Server mode",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                "Run services on the phone and reach them from " +
+                    "your LAN: add a forward in Ports with " +
+                    "\"Expose on LAN\" on, then open " +
+                    "http://<phone-IP>:<port> from another " +
+                    "device. Forwards are loopback-only by " +
+                    "default; SSH is never LAN-exposed.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.autoStartOnLaunch,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(autoStartOnLaunch = it)
+                        )
+                    },
+                )
+                Text("Auto-start VM on app launch")
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.watchdogRestartVm,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(watchdogRestartVm = it)
+                        )
+                    },
+                )
+                Text(
+                    "Watchdog: restart VM if Docker stays " +
+                        "unresponsive"
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.qemuIoThread,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(qemuIoThread = it)
+                        )
+                    },
+                )
+                Text("QEMU disk iothread (faster pull/extract)")
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Switch(
+                    checked = settings.mitigationsOff,
+                    onCheckedChange = {
+                        vm.updateServerSettings(
+                            settings.copy(mitigationsOff = it)
+                        )
+                    },
+                )
+                Text(
+                    "Guest mitigations=off (faster under " +
+                        "emulation; next cold boot)"
+                )
+            }
+            Text(
+                state.avfSummary ?: "AVF: probing…",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                "Always-on costs battery and heat: keep the " +
+                    "phone plugged in, ventilated, and exempt " +
+                    "DockDroid from battery optimisation. " +
+                    "See docs/SERVER.md.",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
     }
 }
@@ -807,13 +913,16 @@ private fun DeployDialog(
                 }
                 Text(
                     if (hostNetwork) {
-                        "Equivalent to: docker run -d --name nginx --network=host " +
+                        "Equivalent to: docker run -d --restart unless-stopped " +
+                            "--name nginx --network=host " +
                             "nginx:alpine. No -p publishing: the container shares " +
                             "the guest network and must itself listen on guest " +
                             "8080 (stock nginx listens on 80, so it needs " +
                             "\"listen 8080;\" config) for the phone 8080 forward."
                     } else {
-                        "Equivalent to: docker run -d --name nginx -p 8080:80 nginx:alpine. " +
+                        "Equivalent to: docker run -d --restart unless-stopped " +
+                            "--name nginx -p 8080:80 nginx:alpine. " +
+                            "Restart policy brings it back after VM restarts. " +
                             "Phone port 8080 is forwarded to guest 8080, so open " +
                             "http://127.0.0.1:8080 in the phone browser."
                     },
@@ -878,6 +987,7 @@ private fun ContainerLogsDialog(container: DockerContainer, vm: VmViewModel, onD
 private fun PortsTab(state: VmUiState, vm: VmViewModel) {
     var hostPort by remember { mutableStateOf("") }
     var guestPort by remember { mutableStateOf("") }
+    var exposeLan by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
@@ -898,9 +1008,12 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            "127.0.0.1:${forward.hostPort} → guest:${forward.guestPort}" +
+                            "${forward.bindAddress}:${forward.hostPort} → guest:${forward.guestPort}" +
                                 when {
                                     forward.builtIn -> "  (built-in)"
+                                    forward.exposeLan && forward.viaProxy ->
+                                        "  (LAN, app proxy)"
+                                    forward.exposeLan -> "  (LAN)"
                                     forward.viaProxy -> "  (app proxy)"
                                     else -> ""
                                 }
@@ -918,6 +1031,26 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                 }
             }
         }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Switch(
+                checked = exposeLan,
+                onCheckedChange = { exposeLan = it },
+            )
+            Text("Expose on LAN (server mode)")
+        }
+        if (exposeLan) {
+            Text(
+                "Warning: anyone on your Wi-Fi/LAN will be " +
+                    "able to reach this guest port via the " +
+                    "phone IP. Only expose services with " +
+                    "their own login, and never on untrusted " +
+                    "networks.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 hostPort, { hostPort = it.filter(Char::isDigit) },
@@ -932,7 +1065,7 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                     val h = hostPort.toIntOrNull()
                     val g = guestPort.toIntOrNull()
                     if (h != null && g != null) {
-                        vm.addPortForward(h, g)
+                        vm.addPortForward(h, g, exposeLan)
                         hostPort = ""
                         guestPort = ""
                     }

@@ -10,6 +10,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- AVF probe / future AVF backend: development-mode
+         permissions, granted one-time via adb pm grant (not a
+         runtime prompt). Declaring them is required for the
+         grant to stick. The probe only detects support; no
+         VM is started through AVF yet. See AvfProbe. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_VIRTUAL_MACHINE"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Extract libqemu-*.so to nativeLibraryDir so they can be executed.
          See app/build.gradle.kts packaging.jniLibs.useLegacyPackaging. -->

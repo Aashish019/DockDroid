@@ -45,7 +45,7 @@ class QmpAndQemuCommandTest {
         assertTrue(joined.contains("-machine virt"))
         // No firmware boot-menu/splash pause.
         assertTrue(joined.contains("-boot menu=off,splash-time=0"))
-        assertTrue(joined.contains("-accel tcg,thread=multi,tb-size=256"))
+        assertTrue(joined.contains("-accel tcg,thread=multi,tb-size=512")) // 2048MB guest
         // cortex-a72, not max: measured cached hello-world 30.7s vs 50s
         // at 2 vCPUs on the author's phone.
         assertTrue(joined.contains("-cpu cortex-a72"))
@@ -67,6 +67,15 @@ class QmpAndQemuCommandTest {
         // romfile= disables the PXE option ROM we do not ship.
         assertTrue(joined.contains("-device virtio-net-pci,netdev=net0,romfile="))
         assertTrue(joined.contains("-device virtio-rng-pci,romfile="))
+        // Per-disk iothread (server/speed round).
+        assertTrue(joined.contains("-object iothread,id=iothread0"))
+        assertTrue(joined.contains("if=none,id=drive0"))
+        assertTrue(
+            joined.contains(
+                "-device virtio-blk-pci,drive=drive0," +
+                    "iothread=iothread0,romfile="
+            )
+        )
         assertTrue(joined.contains("-qmp unix:"))
         assertTrue(cmd.contains("-nographic"))
         assertFalse(joined.contains("kvm"))
@@ -157,14 +166,14 @@ class QmpAndQemuCommandTest {
             listOf(
                 PortForward(2222, 22, builtIn = true),
                 PortForward(8081, 8081, viaProxy = true),
-                PortForward(9000, 9000, protocol = "udp"),
+                PortForward(9000, 9000, protocol = "udp", exposeLan = true),
             )
         )
-        assertEquals("8081:8081:tcp,9000:9000:udp", encoded)
+        assertEquals("8081:8081:tcp,9000:9000:udp:lan", encoded)
         assertEquals(
             listOf(
                 PortForward(8081, 8081),
-                PortForward(9000, 9000, protocol = "udp"),
+                PortForward(9000, 9000, protocol = "udp", exposeLan = true),
             ),
             com.aashish.dockdroid.vm.PortForwardStore.decode(encoded),
         )
@@ -221,6 +230,54 @@ class QmpAndQemuCommandTest {
     @Test(expected = com.aashish.dockdroid.vm.QmpException::class)
     fun `unexpected hmp hostfwd remove reply is failure`() {
         QmpClient.interpretHostFwdRemoveReply("invalid command")
+    }
+
+    @Test
+    fun `tb size and iothread toggle`() {
+        assertEquals(512, QemuCommand.tbSizeMb(2048))
+        assertEquals(512, QemuCommand.tbSizeMb(4096))
+        assertEquals(256, QemuCommand.tbSizeMb(1024))
+        val noIo = QemuCommand.build(
+            fakePaths(),
+            config = com.aashish.dockdroid.vm.VmConfig(
+                useIoThread = false, ramMb = 1024,
+            ),
+            kvmAvailable = false,
+        ).joinToString(" ")
+        assertTrue(noIo.contains("tb-size=256"))
+        assertFalse(noIo.contains("iothread"))
+        assertTrue(noIo.contains("if=virtio,cache=writeback"))
+    }
+
+    @Test
+    fun `lan forward binds all interfaces, builtins stay loopback`() {
+        val cmd = QemuCommand.build(
+            fakePaths(), kvmAvailable = false,
+            extraForwards = listOf(
+                PortForward(9000, 9000, exposeLan = true),
+                PortForward(9001, 9001),
+            ),
+        ).joinToString(" ")
+        assertTrue(cmd.contains("hostfwd=tcp:0.0.0.0:9000-:9000"))
+        assertTrue(cmd.contains("hostfwd=tcp:127.0.0.1:9001-:9001"))
+        assertTrue(cmd.contains("hostfwd=tcp:127.0.0.1:2222-:22"))
+        assertEquals(
+            "hostfwd_add net0 tcp:0.0.0.0:9000-:9000",
+            QmpClient.hostFwdAddCommand(
+                PortForward(9000, 9000, exposeLan = true)
+            ),
+        )
+        assertEquals(
+            "hostfwd_remove net0 tcp:0.0.0.0:9000",
+            QmpClient.hostFwdRemoveCommand(
+                PortForward(9000, 9000, exposeLan = true)
+            ),
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `builtin forward cannot be lan exposed`() {
+        PortForward(2222, 22, builtIn = true, exposeLan = true)
     }
 
     @Test
