@@ -28,10 +28,15 @@ what can DockDroid adopt?
   development environment — (Experimental) Run Linux
   terminal on Android" (author screenshot 2027-01-01,
   toggle off), so AVF/pKVM is present despite the 8350
-  being below the reported 9400+ line.** Verdict pending
-  the in-app AVF probe: non-protected capability + the two
-  adb grants still to confirm. AVF priority is up; UML and
-  QEMU/guest tuning remain the fallback routes.
+  being below the reported 9400+ line.** Probe result
+  2027-01-02 (toggle ON): feature=false, manager=false,
+  capabilities=null, apexVirt=true, nodes=[], grants=false
+  — system AVF stack present (Linux Terminal) but **not
+  exposed to third-party apps** on this ROM; adb grants
+  cannot declare the feature or register the manager.
+  AVF backend is closed for her phone unless a grant
+  experiment + re-probe surprises; UML and QEMU/guest
+  tuning are the routes. See "Author device assessment".
 - **Licence warning:** Podroid is GPL-2.0. Ideas and facts are
   fine to learn from; copying code, kernel config files, scripts
   or assets into DockDroid (MIT) would make the combined work
@@ -192,10 +197,43 @@ now Android 17 (author-reported).
 - **Update 2027-01-01: the "Linux development
   environment" toggle IS present** in Developer options
   (author screenshot, toggle off), so Motorola/MediaTek
-  did enable AVF in the Android 17 build. Verdict pending
-  probe: non-protected capability and the two adb grants
-  still need confirming (in-app AvfProbe, Dashboard/Logs).
-  Custom-VM use needs those grants either way.
+  did enable AVF in the Android 17 build for the system
+  Terminal app.
+- **Probe result 2027-01-02 (toggle ON, sdk 37):**
+  `feature=false manager=false capabilities=null
+  nonProtected=false protected=false apexVirt=true
+  nodes=[] grants manage=false custom=false`, no probe
+  exception notes — i.e. the manager class loaded and
+  `getSystemService(Class)` returned null. Probe strings
+  verified against AOSP: class
+  `android.system.virtualmachine.VirtualMachineManager`,
+  feature `android.software.virtualization_framework`
+  (`FEATURE_VIRTUALIZATION_FRAMEWORK`), capability bits
+  1/2, documented lookup `getSystemService(Class)`; there
+  is no public service-name constant [9]. So this is not
+  a probe typo. Interpretation: Motorola/MediaTek ship
+  the AVF stack (`/apex/com.android.virt`, Linux Terminal
+  — a non-protected custom VM for the privileged system
+  Terminal app) without declaring the feature or
+  registering the manager for third-party apps.
+  `feature=false` is therefore definitive for the
+  Podroid-style third-party route on this ROM: Podroid's
+  own step 1 says no feature line = AVF not available,
+  and its Auto probe requires feature + both grants +
+  non-protected [8]. The two adb grants only authorise
+  an app where AVF is already exposed (AOSP: privileged
+  Android 14, preinstalled 15, adb-grantable for
+  development [9]); they cannot create the feature
+  declaration or service registration. `nodes=[]` is
+  weak evidence (SELinux can hide `/dev/gzvm` etc. from
+  an app sandbox). Cheap experiment, not a plan:
+  `adb shell pm list features | grep virtualization`,
+  `adb shell getprop ro.boot.hypervisor.vm.supported`,
+  try both `pm grant`s, re-probe; if feature stays
+  false, closed. Probe v2 logs every step (service name,
+  candidate names, direct-constructor diagnostic,
+  raw hypervisor props, permission definitions,
+  exceptions) and reports verdict `NOT_EXPOSED`.
 - UML has no such gate (any arm64, no permission) and is
   therefore the realistic near-native-ish route for her
   phone, with phantom-process and sandbox caveats.
@@ -299,7 +337,7 @@ could add on top of the real VM later.
 | Direct kernel boot enable (assets already extracted/pinned) | sandbox 63 vs 79 s to SSH | days | Low-medium; phone-measure, keep edk2 fallback |
 | Lean guest (service audit, Dropbear?, no dockerd-wait redefinition of READY) | unknown, maybe large | days-weeks | Medium; don't break heals. Stage-time Logs first |
 | Custom kernel + squashfs/overlay rootfs (Podroid model) | boot toward tens of seconds (est.) | weeks | High: kernel build pipeline, config maintenance, image format change, update story. GPL kernel source obligations |
-| AVF backend | near-native (boot ~10 s, docker run ~0.85 s on Pixel 10 [5]) | weeks | Pixel 8+/D9400+/Exynos 2500 class reported, **but author phone shows Linux dev toggle — probe pending**; adb grants; crosvm config, vsock networking, raw disk conversion (qcow2→raw), no snapshot/savevm, no QMP. Support-if-present only |
+| AVF backend | near-native (boot ~10 s, docker run ~0.85 s on Pixel 10 [5]) | weeks | Pixel 8+/D9400+/Exynos 2500 class reported, **author phone: Linux Terminal present but AVF not exposed to third parties (probe 2027-01-02)**; adb grants; crosvm config, vsock networking, raw disk conversion (qcow2→raw), no snapshot/savevm, no QMP. Support-if-present only |
 | UML backend | 2-4x CPU, ~2.5x boot [4] | weeks | Experimental arm64 port [12]; phantom-process limit; not a sandbox; GPL kernel binary; passt networking; same-disk fallback design needed |
 | proot mode | instant | weeks | Breaks real-Docker promise; separate product. Skip |
 
@@ -343,9 +381,10 @@ process warning are must-haves, per Podroid experience [8].
 
 ## Concrete next steps (ranked)
 
-1. **AVF probe** (design above) in app + author runs it /
-   checks Linux-terminal toggle. Half day. Settles AVF for
-   her phone with evidence.
+1. ~~AVF probe~~ Done 2027-01-02: NOT_EXPOSED on author
+   phone (see above). Optional adb grant experiment +
+   re-probe with probe v2; do not build an AVF backend
+   for her phone on hope.
 2. **Stage-time cold boot** on phone (firmware→kernel→OpenRC
    →dockerd→READY from Logs timestamps) vs Podroid's ~40 s.
    Half day. Tells us where 330 s goes.
@@ -365,8 +404,9 @@ process warning are must-haves, per Podroid experience [8].
 
 Questions for author: confirm Android 17 build; does
 Developer options "Linux development environment" toggle:
-YES, present (author screenshot 2027-01-01, off). Remaining:
-AVF probe verdict (non-protected? grants?).
+YES, present (author screenshot 2027-01-01; turned ON
+2027-01-02). AVF probe verdict: NOT_EXPOSED (feature
+undeclared, manager unregistered, APEX present).
 Can she run the two adb checks (feature + hypervisor props)?
 RAM variant of her Edge 60 Pro (8/12/16 GB) for tb-size/zram
 sizing?

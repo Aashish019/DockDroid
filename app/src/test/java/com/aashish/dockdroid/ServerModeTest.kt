@@ -100,17 +100,21 @@ class ServerModeTest {
         custom: Boolean = false,
         vmProp: Boolean? = null,
         protectedProp: Boolean? = null,
+        feature: Boolean = capabilities != null,
+        apex: Boolean = capabilities != null,
+        classLoaded: Boolean = false,
     ) = AvfProbe.Evidence(
         sdkInt = 37,
-        featurePresent = capabilities != null,
+        featurePresent = feature,
         managerPresent = capabilities != null,
         capabilities = capabilities,
         managePermissionGranted = manage,
         customPermissionGranted = custom,
-        apexVirtPresent = capabilities != null,
+        apexVirtPresent = apex,
         hypervisorVmSupported = vmProp,
         hypervisorProtectedVmSupported = protectedProp,
         hypervisorNodes = emptyList(),
+        managerClassLoaded = classLoaded,
     )
 
     @Test
@@ -136,19 +140,50 @@ class ServerModeTest {
                 evidence(AvfProbe.CAPABILITY_PROTECTED_VM)
             ),
         )
+        // Feature declared but no VM capability and no stack
+        // evidence beyond it: absent, not "not exposed".
         assertEquals(
             AvfProbe.Verdict.ABSENT,
-            AvfProbe.decide(evidence(0)),
+            AvfProbe.decide(evidence(0, apex = false)),
         )
         // Capability unreadable (permission-gated): fall back
         // to hypervisor properties.
         assertEquals(
             AvfProbe.Verdict.NEEDS_GRANTS,
-            AvfProbe.decide(evidence(null, vmProp = true)),
+            AvfProbe.decide(
+                evidence(null, vmProp = true, feature = true)
+            ),
         )
         assertEquals(
             AvfProbe.Verdict.ABSENT,
             AvfProbe.decide(evidence(null)),
+        )
+        // Author device 2027-01-02 (Moto Edge 60 Pro, sdk 37,
+        // Linux Terminal toggle ON): feature=false,
+        // manager=false, capabilities=null, apexVirt=true.
+        // System AVF stack present, third-party route closed;
+        // grants cannot declare the feature.
+        assertEquals(
+            AvfProbe.Verdict.NOT_EXPOSED,
+            AvfProbe.decide(
+                evidence(
+                    null, feature = false, apex = true,
+                    classLoaded = true,
+                )
+            ),
+        )
+        // Even with both grants and non-protected support
+        // readable via props/direct construction, no feature
+        // declaration means not exposed, never READY.
+        assertEquals(
+            AvfProbe.Verdict.NOT_EXPOSED,
+            AvfProbe.decide(
+                evidence(
+                    AvfProbe.CAPABILITY_NON_PROTECTED_VM,
+                    manage = true, custom = true,
+                    feature = false, apex = true,
+                )
+            ),
         )
     }
 

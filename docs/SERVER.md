@@ -131,11 +131,18 @@ Prefer a VPN overlay over exposing ports to the internet:
 
 Moto Edge 60 Pro, Android 17: Developer options **does**
 show "Linux development environment — (Experimental) Run
-Linux terminal on Android" (author screenshot 2027-01-01,
-toggle currently off). So AVF/pKVM is present despite the
-Dimensity 8350 being below the reported 9400+ line —
-verdict pending the in-app probe (Dashboard "AVF:" line,
-Logs detail): non-protected VM capability and the two adb
-grants (`MANAGE_VIRTUAL_MACHINE`,
-`USE_CUSTOM_VIRTUAL_MACHINE`) still need confirming before
-an AVF backend is feasible. See docs/COMPETITORS.md.
+Linux terminal on Android" (author screenshots
+2027-01-01/02, toggle turned ON), so a system AVF stack
+exists despite the Dimensity 8350 being below the
+reported 9400+ line. In-app probe 2027-01-02 (sdk 37):
+`feature=false manager=false capabilities=null
+apexVirt=true nodes=[] grants=false` — AVF is **not
+exposed to third-party apps** on this ROM (feature
+undeclared, manager unregistered); the Linux Terminal
+works because it is a privileged system app. adb grants
+(`MANAGE_VIRTUAL_MACHINE`, `USE_CUSTOM_VIRTUAL_MACHINE`)
+cannot create the feature declaration, so an AVF backend
+is not feasible for DockDroid on her phone unless a
+grant experiment + re-probe surprises. Server mode
+therefore stays QEMU/TCG + snapshot resume; UML is the
+near-native research route. See docs/COMPETITORS.md.
