@@ -42,6 +42,23 @@ class DockerControllerTest {
         DockerController.validatedContainerRef("web; rm -rf /")
     }
 
+    @Test
+    fun `remove command force removes quoted ref`() {
+        assertEquals(
+            "docker rm -f 'nginx81'",
+            DockerController.buildRemoveCommand("nginx81"),
+        )
+        assertEquals(
+            "docker rm -f 'abc123def456'",
+            DockerController.buildRemoveCommand("abc123def456"),
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `remove command rejects shell injection`() {
+        DockerController.buildRemoveCommand("web; rm -rf /")
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun `image ref validation rejects shell injection`() {
         DockerController.validatedImageRef("nginx;id")

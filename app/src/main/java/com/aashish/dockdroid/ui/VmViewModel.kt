@@ -13,9 +13,15 @@ import com.aashish.dockdroid.vm.DockerNetworkMode
 import com.aashish.dockdroid.vm.GuestDns
 import com.aashish.dockdroid.vm.InFlightActions
 import com.aashish.dockdroid.vm.PortForward
+import com.aashish.dockdroid.vm.PortForwardStore
 import com.aashish.dockdroid.vm.QemuVmService
 import com.aashish.dockdroid.vm.QmpClient
 import com.aashish.dockdroid.vm.SshKeyManager
+import com.aashish.dockdroid.vm.SshTunnel
+import com.aashish.dockdroid.vm.TcpForwardProxies
+import com.aashish.dockdroid.vm.TerminalBuffer
+import com.aashish.dockdroid.vm.TerminalCommands
+import com.aashish.dockdroid.vm.TcpForwardProxy
 import com.aashish.dockdroid.vm.VmPaths
 import com.aashish.dockdroid.vm.VmRepository
 import com.aashish.dockdroid.vm.VmStatus
@@ -72,8 +78,30 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
     private fun mutatingBusy(): Boolean =
         inFlight.anyBusyWithPrefix("container:") || inFlight.isBusy("deploy")
 
+    private val prefs =
+        application.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+
     init {
+        // Restore saved user forwards: they apply at VM start via
+        // boot-time hostfwd (the phone-proven path), so a forward
+        // added while running — possibly served by the app TCP
+        // proxy fallback — survives app/VM restarts.
+        val saved = PortForwardStore.decode(prefs.getString(PREF_FORWARDS, null))
+            .filter { savedForward ->
+                state.value.portForwards.none { it.hostPort == savedForward.hostPort }
+            }
+        if (saved.isNotEmpty()) {
+            VmRepository.update {
+                it.copy(portForwards = it.portForwards + saved)
+            }
+        }
         refreshSetup()
+    }
+
+    private fun persistForwards() {
+        prefs.edit()
+            .putString(PREF_FORWARDS, PortForwardStore.encode(state.value.portForwards))
+            .apply()
     }
 
     fun refreshSetup() {
@@ -219,6 +247,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             "start" -> "Starting $idOrName"
             "stop" -> "Stopping $idOrName"
             "restart" -> "Restarting $idOrName"
+            "delete" -> "Deleting $idOrName"
             else -> error("Unknown action $action")
         }
         val key = "container:$idOrName"
@@ -229,10 +258,13 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 val result = when (action) {
                     "start" -> docker.startContainer(idOrName)
                     "stop" -> docker.stopContainer(idOrName)
+                    "delete" -> docker.removeContainer(idOrName)
                     else -> docker.restartContainer(idOrName)
                 }
-                _snackbar.value = if (result.ok) "$action: $idOrName done"
-                else "$action failed: ${result.stderr.trim()}"
+                _snackbar.value = if (result.ok) {
+                    if (action == "delete") "Deleted $idOrName"
+                    else "$action: $idOrName done"
+                } else "$action failed: ${result.stderr.trim()}"
                 done = result.ok
             } catch (e: Exception) {
                 _snackbar.value = "$action failed: ${e.message}"
@@ -287,7 +319,13 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 endAction("deploy")
             }
-            if (done) refreshContainers()
+            if (done) {
+                refreshContainers()
+                // hostPort here is the guest-side published port.
+                if (networkMode == DockerNetworkMode.BRIDGE && hostPort != null) {
+                    autoForwardGuestPort(hostPort)
+                }
+            }
         }
     }
 
@@ -336,7 +374,11 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                 endAction("deploy")
             }
             refreshComposeProjects()
-            if (done) refreshContainers()
+            if (done) {
+                refreshContainers()
+                ComposeDeploy.publishedGuestPorts(yaml)
+                    .forEach { autoForwardGuestPort(it) }
+            }
         }
     }
 
@@ -385,6 +427,31 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Port forwarding ---------------------------------------------------
 
+    /**
+     * After a successful deploy publishing guest [guestPort],
+     * make sure the phone can reach it: built-in 8080 already
+     * forwards; any other guest port gets a same-number phone
+     * forward added automatically (QMP, else app TCP proxy,
+     * else saved for next start). Phone bug 2027-01-01: nginx
+     * on guest 8081 deployed but was unreachable. No-op when a
+     * forward for that phone port already exists.
+     */
+    private fun autoForwardGuestPort(guestPort: Int) {
+        if (guestPort == 8080) return
+        if (guestPort !in 1024..65535) {
+            _snackbar.value =
+                "Guest port $guestPort published; add a forward for " +
+                    "it in the Ports tab to open it on the phone."
+            return
+        }
+        if (state.value.portForwards.any { it.hostPort == guestPort }) return
+        VmRepository.appendLog(
+            "Auto-adding forward $guestPort -> guest $guestPort " +
+                "for deployed service"
+        )
+        addPortForward(guestPort, guestPort)
+    }
+
     fun addPortForward(hostPort: Int, guestPort: Int) {
         if (hostPort !in 1024..65535 || guestPort !in 1..65535) {
             _snackbar.value = "Host port must be 1024–65535, guest port 1–65535."
@@ -398,18 +465,67 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         if (!tryBegin("port:add:$hostPort", "Adding forward $hostPort")) return
         viewModelScope.launch {
             try {
-                if (state.value.isRunning) {
-                    // Throws if QEMU rejects the forward; only persist
-                    // after QMP/HMP success so the saved list never
-                    // claims a forward that does not exist.
-                    qmp.addHostForward(forward)
+                var applied = forward
+                var message: String
+                if (!state.value.isRunning) {
+                    message = "Saved. It will apply next time the VM starts."
+                } else {
+                    // 1) Dynamic QMP hostfwd_add (both spellings).
+                    // Phone evidence 2027-01-01: this failed with
+                    // "socket not created" on Termux QEMU 11.1.4
+                    // while boot-time hostfwd works, so failure is
+                    // expected there and falls through to (2).
+                    val qmpError = try {
+                        qmp.addHostForward(forward) { line ->
+                            VmRepository.appendLog(line)
+                        }
+                        null
+                    } catch (e: Exception) {
+                        VmRepository.appendLog(
+                            "Dynamic hostfwd_add failed for " +
+                                "$hostPort -> guest $guestPort: ${e.message}"
+                        )
+                        e
+                    }
+                    message = if (qmpError == null) {
+                        "Forwarding $hostPort → guest $guestPort"
+                    } else {
+                        // 2) App-side TCP proxy via SSH direct-tcpip:
+                        // works now, no reboot, no QEMU cooperation.
+                        try {
+                            withContext(Dispatchers.IO) {
+                                TcpForwardProxies.start(
+                                    TcpForwardProxy(
+                                        forward,
+                                        connectGuest = { port ->
+                                            docker.openDirectTcpIp(port)
+                                        },
+                                        log = { VmRepository.appendLog(it) },
+                                    )
+                                )
+                            }
+                            applied = forward.copy(viaProxy = true)
+                            "Forwarding $hostPort → guest $guestPort " +
+                                "(app proxy; QEMU dynamic forward failed)"
+                        } catch (e: Exception) {
+                            // 3) Save for next VM start: boot-time
+                            // hostfwd is the phone-proven path.
+                            VmRepository.appendLog(
+                                "TCP proxy bind $hostPort failed: " +
+                                    "${e.message}; forward saved for " +
+                                    "next VM start"
+                            )
+                            "Saved $hostPort → guest $guestPort. " +
+                                "It will apply next time the VM starts " +
+                                "(dynamic forward failed: ${qmpError.message})"
+                        }
+                    }
                 }
                 VmRepository.update {
-                    it.copy(portForwards = it.portForwards + forward)
+                    it.copy(portForwards = it.portForwards + applied)
                 }
-                _snackbar.value =
-                    if (state.value.isRunning) "Forwarding $hostPort → guest $guestPort"
-                    else "Saved. It will apply next time the VM starts."
+                persistForwards()
+                _snackbar.value = message
             } catch (e: Exception) {
                 _snackbar.value = "Could not add forward: ${e.message}"
             } finally {
@@ -430,10 +546,32 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         ) return
         viewModelScope.launch {
             try {
-                if (state.value.isRunning) qmp.removeHostForward(forward)
-                VmRepository.update {
-                    it.copy(portForwards = it.portForwards - forward)
+                // Stop the app proxy if it serves this forward.
+                TcpForwardProxies.stop(forward.hostPort)
+                if (state.value.isRunning && !forward.viaProxy) {
+                    // Best-effort: a forward saved for next start
+                    // (or added at boot) may not be removable
+                    // dynamically; removing it from the saved list
+                    // still stops it applying on future boots.
+                    try {
+                        qmp.removeHostForward(forward)
+                    } catch (e: Exception) {
+                        VmRepository.appendLog(
+                            "hostfwd_remove ${forward.hostPort} failed " +
+                                "(${e.message}); removed from saved " +
+                                "forwards, applies from next VM start"
+                        )
+                    }
                 }
+                VmRepository.update {
+                    it.copy(
+                        portForwards = it.portForwards.filter {
+                            it.hostPort != forward.hostPort || it.builtIn
+                        }
+                    )
+                }
+                persistForwards()
+                _snackbar.value = "Removed forward ${forward.hostPort}"
             } catch (e: Exception) {
                 _snackbar.value = "Could not remove forward: ${e.message}"
             } finally {
@@ -442,7 +580,123 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- Terminal ----------------------------------------------------------
+    //
+    // Interactive SSH shell (pty) in the guest as the docker user
+    // (sudo available). Session persists while the Terminal tab
+    // is open; the tab closes it on dispose, and it is closed
+    // here if the VM leaves READY. Output is ANSI-stripped and
+    // capped (TerminalBuffer) — no VT100 emulation.
+
+    private val _terminalOutput = MutableStateFlow("")
+    val terminalOutput: StateFlow<String> = _terminalOutput.asStateFlow()
+
+    private val _terminalConnected = MutableStateFlow(false)
+    val terminalConnected: StateFlow<Boolean> =
+        _terminalConnected.asStateFlow()
+
+    private val terminalBuffer = TerminalBuffer()
+    private var terminalTunnel: SshTunnel? = null
+    private var terminalReader: Thread? = null
+
+    fun connectTerminal() {
+        if (_terminalConnected.value) return
+        if (state.value.status != VmStatus.READY) {
+            _snackbar.value = "Start the VM and wait for READY first."
+            return
+        }
+        if (!tryBegin("terminal:connect", "Connecting terminal")) return
+        viewModelScope.launch {
+            try {
+                val tunnel = withContext(Dispatchers.IO) { docker.openShell() }
+                terminalTunnel = tunnel
+                _terminalConnected.value = true
+                terminalBuffer.append(
+                    "[connected to guest as docker user; " +
+                        "sudo is available]\n"
+                )
+                _terminalOutput.value = terminalBuffer.snapshot()
+                terminalReader = Thread({
+                    val buffer = ByteArray(4096)
+                    try {
+                        while (true) {
+                            val read = tunnel.input.read(buffer)
+                            if (read < 0) break
+                            terminalBuffer.append(
+                                String(buffer, 0, read, Charsets.UTF_8)
+                            )
+                            _terminalOutput.value =
+                                terminalBuffer.snapshot()
+                        }
+                    } catch (e: Exception) {
+                        // Channel closed (VM stop / disconnect).
+                    } finally {
+                        _terminalConnected.value = false
+                    }
+                }, "dockdroid-terminal-reader").apply {
+                    isDaemon = true
+                    start()
+                }
+            } catch (e: Exception) {
+                _snackbar.value = "Terminal connect failed: ${e.message}"
+                _terminalConnected.value = false
+            } finally {
+                endAction("terminal:connect")
+            }
+        }
+    }
+
+    fun sendTerminalCommand(command: String) {
+        val tunnel = terminalTunnel
+        if (tunnel == null || !_terminalConnected.value) {
+            _snackbar.value = "Terminal is not connected."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                tunnel.output.write((command + "\n").toByteArray(Charsets.UTF_8))
+                tunnel.output.flush()
+            } catch (e: Exception) {
+                _terminalConnected.value = false
+            }
+        }
+    }
+
+    fun sendTerminalCtrlC() {
+        val tunnel = terminalTunnel ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                tunnel.output.write(byteArrayOf(TerminalCommands.CTRL_C))
+                tunnel.output.flush()
+            } catch (e: Exception) {
+                _terminalConnected.value = false
+            }
+        }
+    }
+
+    fun clearTerminal() {
+        terminalBuffer.clear()
+        _terminalOutput.value = terminalBuffer.snapshot()
+    }
+
+    fun disconnectTerminal() {
+        terminalTunnel?.close()
+        terminalTunnel = null
+        terminalReader = null
+        _terminalConnected.value = false
+    }
+
+    fun reconnectTerminal() {
+        disconnectTerminal()
+        connectTerminal()
+    }
+
     fun clearSnackbar() {
         _snackbar.value = null
+    }
+
+    companion object {
+        private const val PREFS_NAME = "dockdroid"
+        private const val PREF_FORWARDS = "port_forwards"
     }
 }

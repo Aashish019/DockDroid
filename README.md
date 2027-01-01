@@ -106,8 +106,14 @@ Key design decisions:
   (edk2-aarch64-code.fd, proven on the author's phone with `-bios`)
   is bundled in the APK and installed to `files/vm/QEMU_EFI.fd`
   SHA-256 verified.
-- **Dynamic port forwards** use HMP `hostfwd_add`/`hostfwd_remove` through
-  QMP's `human-monitor-command`, so they apply without rebooting the VM.
+- **Dynamic port forwards** try HMP `hostfwd_add`/`hostfwd_remove` through
+  QMP's `human-monitor-command` first. On the author's phone (Termux
+  QEMU 11.1.4, 2027-01-01) dynamic add fails with `socket not created`
+  even though boot-time hostfwd binds fine and the same syntax works on
+  desktop QEMU 8.2.2 — so the app falls back to an **app-side TCP proxy**
+  (binds the phone port itself, relays via SSH direct-tcpip to the
+  guest port) and saves the forward so it also applies via boot-time
+  hostfwd at next VM start. Either way: no reboot needed.
 - **Nothing fake is committed**: no placeholder binaries, no dummy qcow2,
   no invented checksums. Missing pieces surface in the setup checklist.
 
@@ -328,14 +334,23 @@ Troubleshooting "App not installed":
 1. Open DockDroid and check the setup checklist is green.
 2. Tap **Start VM**. Under TCG emulation, give the guest several minutes;
    the status flips to READY once Docker answers over SSH.
-3. **Containers** tab: refresh, start/stop/restart, view logs, deploy an
+3. **Containers** tab: refresh, start/stop/restart, view logs, delete
+   a container (**Delete**, with confirmation; `docker rm -f`, image
+   kept — image delete is deferred), deploy an
    image (default example: `docker run -d --name nginx -p 8080:80
    nginx:alpine` — guest 8080 is forwarded to phone 8080, so open
    `http://127.0.0.1:8080` in the phone browser).
 4. **Ports** tab: forward a phone port to a guest port, live, no reboot.
    Built-in forwards: `2222 → guest 22` (SSH), `8080 → guest 8080` (web).
+   Deploying a service on another guest port (image or compose) adds
+   its forward automatically.
 5. **Open :8080** on the dashboard opens the forwarded web port in your
-   browser. **Logs** shows QEMU + guest serial console output.
+   browser. **Terminal** is an interactive SSH shell in the guest
+   (docker user, sudo available; quick chips for `docker ps`,
+   `docker images`, `df -h`, `free -m`, `uptime`; Ctrl-C, Clear,
+   Reconnect). ANSI escapes are stripped — no VT100 emulation, so
+   full-screen programs (vim/top) look garbled. **Logs** shows
+   QEMU + guest serial console output.
 6. **Stop VM** (or the notification action) shuts the guest down cleanly.
 
 ### Deploying a compose file
@@ -370,8 +385,10 @@ Containers tab → **Deploy compose**:
 
 Ports in the compose file publish **inside the guest**. Phone port 8080
 is already forwarded to guest 8080, so `"8080:80"` opens at
-`http://127.0.0.1:8080` on the phone. For any other guest port (say a
-service on `"9000:9000"`), add a forward for it in the **Ports** tab.
+`http://127.0.0.1:8080` on the phone. Any other published guest port
+(say `"8081:80"`) gets a same-number phone forward added
+automatically after deploy; you can also add forwards manually in
+the **Ports** tab.
 
 ## Limitations & caveats
 

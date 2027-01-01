@@ -177,6 +177,10 @@ class QemuVmService : Service() {
                 VmRepository.update {
                     it.copy(setup = it.setup.copy(sshKeyPresent = true))
                 }
+                // App TCP proxies must release their phone ports
+                // before QEMU's boot-time hostfwd binds the same
+                // saved forwards (phone-proven path).
+                TcpForwardProxies.stopAll()
                 // Port forwards saved while the VM was stopped apply now.
                 val extraForwards = VmRepository.state.value.portForwards
                     .filter { !it.builtIn }
@@ -331,6 +335,17 @@ class QemuVmService : Service() {
     private fun cleanupAfterExit() {
         dnsProxy?.stop()
         dnsProxy = null
+        // App TCP proxies relay to the guest; with the VM gone
+        // they would only accept-and-fail. Saved forwards apply
+        // via boot-time hostfwd on next start.
+        TcpForwardProxies.stopAll()
+        VmRepository.update { current ->
+            current.copy(
+                portForwards = current.portForwards.map {
+                    if (it.viaProxy) it.copy(viaProxy = false) else it
+                }
+            )
+        }
         // VM gone: next boot's first command is cold again.
         DockerController.resetFirstCommandAllowance()
         statsJob?.cancel()

@@ -75,8 +75,38 @@ class QmpClient(private val socketFile: File) {
      * Dynamic port forwarding without rebooting. hostfwd_add/remove are HMP
      * (human monitor) commands, reached through QMP's human-monitor-command.
      */
-    suspend fun addHostForward(forward: PortForward) {
-        interpretHostFwdAddReply(humanMonitor(hostFwdAddCommand(forward)))
+    /**
+     * Try each hostfwd_add spelling in [hostFwdAddCommands] until
+     * one succeeds. Phone evidence (2027-01-01): adding
+     * 8081 -> guest 8081 while READY failed with HMP reply
+     * "socket not created", while boot-time hostfwd for
+     * 2222/8080 binds fine and the same dynamic syntax succeeds
+     * on desktop QEMU 8.2.2 (verified in sandbox, incl. explicit
+     * guest address and remove). So the syntax is not obviously
+     * wrong; the Termux QEMU 11.1.4 / Android runtime rejects
+     * the dynamic socket creation for a reason we cannot see
+     * from here. Trying the explicit-guest-address spelling is
+     * cheap; if both fail the caller falls back to the app-side
+     * TCP proxy (TcpForwardProxy) and the saved forward applies
+     * at next VM start via boot-time hostfwd. Every attempt and
+     * its exact reply go to [log] (Logs tab).
+     */
+    suspend fun addHostForward(
+        forward: PortForward,
+        log: (String) -> Unit = {},
+    ) {
+        val errors = mutableListOf<String>()
+        for (command in hostFwdAddCommands(forward)) {
+            val reply = humanMonitor(command)
+            log("QMP $command -> ${reply.trim().ifEmpty { "(empty: success)" }}")
+            try {
+                interpretHostFwdAddReply(reply)
+                return
+            } catch (e: QmpException) {
+                errors += "$command: ${e.message}"
+            }
+        }
+        throw QmpException(errors.joinToString("; "))
     }
 
     suspend fun removeHostForward(forward: PortForward) {
@@ -154,8 +184,25 @@ class QmpClient(private val socketFile: File) {
          * port to the LAN. Must match the boot-time forwards in
          * [QemuCommand], or hostfwd_remove will not find the rule.
          */
+        /** Guest DHCP address on the slirp network (10.0.2.15). */
+        const val GUEST_ADDRESS = "10.0.2.15"
+
         fun hostFwdAddCommand(forward: PortForward): String =
             "hostfwd_add net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}-:${forward.guestPort}"
+
+        /**
+         * Spellings tried for a dynamic add, in order: implicit
+         * guest address (same as boot-time hostfwd), then explicit
+         * guest 10.0.2.15. Both bind 127.0.0.1 only — a no-host-
+         * address variant would listen on all interfaces and
+         * expose the guest to the LAN, so it is never tried.
+         * Both spellings verified against desktop QEMU 8.2.2.
+         */
+        fun hostFwdAddCommands(forward: PortForward): List<String> = listOf(
+            hostFwdAddCommand(forward),
+            "hostfwd_add net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}" +
+                "-$GUEST_ADDRESS:${forward.guestPort}",
+        )
 
         fun hostFwdRemoveCommand(forward: PortForward): String =
             "hostfwd_remove net0 ${forward.protocol}:127.0.0.1:${forward.hostPort}"

@@ -1,7 +1,9 @@
 package com.aashish.dockdroid.vm
 
 import android.util.Log
+import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
@@ -154,6 +156,40 @@ class DockerController(
     }
 
     /**
+     * Open an interactive SSH shell channel (pty) in the guest
+     * as the docker user, for the in-app Terminal tab. Same key
+     * and host-key policy as every other SSH path, loopback
+     * only (127.0.0.1:2222 hostfwd). Caller owns the tunnel:
+     * write commands (+ "\n", or Ctrl-C byte 0x03) to
+     * [SshTunnel.output], read shell output from
+     * [SshTunnel.input] on a background thread, close on
+     * tab dispose / VM stop. Blocking; call off main thread.
+     */
+    fun openShell(): SshTunnel {
+        val session = connect(DockerTimeouts.SSH_CONNECT_MS, 0)
+        try {
+            val channel = session.openChannel("shell") as ChannelShell
+            channel.setPty(true)
+            channel.setPtyType("xterm")
+            channel.setPtySize(120, 40, 0, 0)
+            // Streams must be grabbed before connect (JSch contract).
+            val input = channel.inputStream
+            val output = channel.outputStream
+            channel.connect(DockerTimeouts.SSH_CONNECT_MS)
+            return SshTunnel(input, output) {
+                try {
+                    channel.disconnect()
+                } finally {
+                    session.disconnect()
+                }
+            }
+        } catch (e: Exception) {
+            session.disconnect()
+            throw e
+        }
+    }
+
+    /**
      * Heal guest DNS to the live target (app proxy 10.0.2.2 when
      * bound, else patched slirp 10.0.2.3; replaces the legacy
      * 1.1.1.1 pin and the other path), idempotently, once per boot. Returns true if
@@ -224,6 +260,54 @@ class DockerController(
             timeoutMs = DockerTimeouts.RESTART_MS,
             operation = "docker restart $idOrName",
         )
+
+    /**
+     * Delete a container (`docker rm -f`): force-removes even a
+     * running container. The UI confirms first, naming the
+     * container and warning when it is running. The image is NOT
+     * removed (image delete is deferred — see README).
+     */
+    suspend fun removeContainer(idOrName: String): SshResult =
+        exec(
+            buildRemoveCommand(idOrName),
+            timeoutMs = DockerTimeouts.REMOVE_MS,
+            operation = "docker rm -f $idOrName",
+        )
+
+    /**
+     * Open an SSH direct-tcpip channel to guest 127.0.0.1:[guestPort]
+     * (i.e. a port published inside the guest). Used by
+     * TcpForwardProxy when dynamic QMP hostfwd_add fails on the
+     * phone: the app binds the phone port itself and relays each
+     * connection through SSH, no QEMU reconfiguration needed.
+     * Caller owns the returned tunnel and must close it.
+     * Blocking; call off the main thread.
+     */
+    fun openDirectTcpIp(guestPort: Int): SshTunnel {
+        require(guestPort in 1..65535) { "guestPort out of range: $guestPort" }
+        val session = connect(DockerTimeouts.SSH_CONNECT_MS, 0)
+        try {
+            val channel = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+            channel.setHost("127.0.0.1")
+            channel.setPort(guestPort)
+            channel.setOrgIPAddress("127.0.0.1")
+            channel.setOrgPort(0)
+            // Streams must be grabbed before connect (JSch contract).
+            val input = channel.inputStream
+            val output = channel.outputStream
+            channel.connect(DockerTimeouts.SSH_CONNECT_MS)
+            return SshTunnel(input, output) {
+                try {
+                    channel.disconnect()
+                } finally {
+                    session.disconnect()
+                }
+            }
+        } catch (e: Exception) {
+            session.disconnect()
+            throw e
+        }
+    }
 
     suspend fun containerLogs(idOrName: String, tail: Int = 200): String {
         val result = exec(
@@ -421,6 +505,10 @@ class DockerController(
                 "(@sha256:[a-f0-9]{64})?$"
         )
 
+        /** `docker rm -f <ref>` command. Pure, unit-tested. */
+        fun buildRemoveCommand(idOrName: String): String =
+            "docker rm -f ${shellQuote(validatedContainerRef(idOrName))}"
+
         fun validatedContainerRef(value: String): String {
             require(CONTAINER_REF.matches(value)) { "Invalid container name/id: $value" }
             return value
@@ -452,6 +540,25 @@ class DockerController(
                     )
                 }
                 .toList()
+    }
+}
+
+/**
+ * One SSH direct-tcpip tunnel to a guest port. Streams are the
+ * channel's; [close] disconnects channel + session. See
+ * DockerController.openDirectTcpIp / TcpForwardProxy.
+ */
+class SshTunnel(
+    val input: java.io.InputStream,
+    val output: java.io.OutputStream,
+    private val onClose: () -> Unit,
+) : java.io.Closeable {
+    override fun close() {
+        try {
+            onClose()
+        } catch (e: Exception) {
+            // Closing a dead tunnel must never throw into the proxy.
+        }
     }
 }
 

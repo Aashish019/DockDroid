@@ -132,6 +132,52 @@ class QmpAndQemuCommandTest {
     }
 
     @Test
+    fun `dynamic hostfwd add variants implicit then explicit guest`() {
+        // Phone 2027-01-01: dynamic add failed "socket not
+        // created" on Termux QEMU; both spellings verified on
+        // desktop QEMU 8.2.2. Never a no-host-address variant
+        // (would bind all interfaces).
+        val commands = QmpClient.hostFwdAddCommands(PortForward(8081, 8081))
+        assertEquals(
+            listOf(
+                "hostfwd_add net0 tcp:127.0.0.1:8081-:8081",
+                "hostfwd_add net0 tcp:127.0.0.1:8081-10.0.2.15:8081",
+            ),
+            commands,
+        )
+        assertTrue(commands.all { it.contains("tcp:127.0.0.1:") })
+    }
+
+    @Test
+    fun `port forward store round trip drops builtins and junk`() {
+        val encoded = com.aashish.dockdroid.vm.PortForwardStore.encode(
+            listOf(
+                PortForward(2222, 22, builtIn = true),
+                PortForward(8081, 8081, viaProxy = true),
+                PortForward(9000, 9000, protocol = "udp"),
+            )
+        )
+        assertEquals("8081:8081:tcp,9000:9000:udp", encoded)
+        assertEquals(
+            listOf(
+                PortForward(8081, 8081),
+                PortForward(9000, 9000, protocol = "udp"),
+            ),
+            com.aashish.dockdroid.vm.PortForwardStore.decode(encoded),
+        )
+        assertEquals(
+            emptyList<PortForward>(),
+            com.aashish.dockdroid.vm.PortForwardStore.decode(null),
+        )
+        assertEquals(
+            listOf(PortForward(8081, 8081)),
+            com.aashish.dockdroid.vm.PortForwardStore.decode(
+                "junk,80:80:tcp,8081:8081:tcp,8081:9999:tcp,70000:1:tcp"
+            ),
+        )
+    }
+
+    @Test
     fun `empty hmp hostfwd add reply is success`() {
         QmpClient.interpretHostFwdAddReply("")
         QmpClient.interpretHostFwdAddReply("  \r\n")

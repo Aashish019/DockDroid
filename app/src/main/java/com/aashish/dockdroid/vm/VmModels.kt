@@ -147,6 +147,15 @@ data class PortForward(
     val protocol: String = "tcp",
     /** true for the two forwards baked into the QEMU command line at boot. */
     val builtIn: Boolean = false,
+    /**
+     * true when this forward is currently served by the app-side TCP
+     * proxy (SSH direct-tcpip) because dynamic QMP hostfwd_add
+     * failed on the phone ("socket not created", 2027-01-01). The
+     * forward is still saved, so at next VM start QEMU's boot-time
+     * hostfwd binds it and the proxy is not needed. Runtime-only:
+     * never persisted.
+     */
+    val viaProxy: Boolean = false,
 ) {
     init {
         // These values end up in QEMU/HMP command strings; keep them sane
@@ -154,6 +163,41 @@ data class PortForward(
         require(hostPort in 1..65535) { "hostPort out of range: $hostPort" }
         require(guestPort in 1..65535) { "guestPort out of range: $guestPort" }
         require(protocol == "tcp" || protocol == "udp") { "protocol must be tcp or udp" }
+    }
+}
+
+/**
+ * Persistence encoding for user port forwards (SharedPreferences
+ * string). Saved forwards apply at VM start via boot-time hostfwd
+ * (QemuVmService passes them as extraForwards), which is the path
+ * proven on the phone; dynamic hostfwd_add is not (see
+ * PortForward.viaProxy). Pure, unit-tested. Format:
+ * "hostPort:guestPort:protocol" entries joined by commas.
+ * Built-ins and the runtime viaProxy flag are never stored.
+ */
+object PortForwardStore {
+    fun encode(forwards: List<PortForward>): String =
+        forwards.filter { !it.builtIn }
+            .joinToString(",") { "${it.hostPort}:${it.guestPort}:${it.protocol}" }
+
+    fun decode(encoded: String?): List<PortForward> {
+        if (encoded.isNullOrBlank()) return emptyList()
+        val seen = mutableSetOf<Int>()
+        return encoded.split(",").mapNotNull { entry ->
+            val parts = entry.trim().split(":")
+            if (parts.size != 3) return@mapNotNull null
+            val host = parts[0].toIntOrNull() ?: return@mapNotNull null
+            val guest = parts[1].toIntOrNull() ?: return@mapNotNull null
+            val protocol = parts[2]
+            if (host !in 1024..65535 || guest !in 1..65535) {
+                return@mapNotNull null
+            }
+            if (protocol != "tcp" && protocol != "udp") {
+                return@mapNotNull null
+            }
+            if (!seen.add(host)) return@mapNotNull null
+            PortForward(host, guest, protocol)
+        }
     }
 }
 

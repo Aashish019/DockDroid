@@ -104,6 +104,37 @@ class ComposeDeployTest {
     }
 
     @Test
+    fun `published guest ports parsed for auto forward`() {
+        val yaml = """
+            services:
+              web:
+                image: nginx:alpine
+                ports:
+                  - "8081:80"
+                  - 9000:9000
+              api:
+                image: example/api
+                ports:
+                  - "127.0.0.1:8082:8080/tcp"
+                  - "8081:80"
+                environment:
+                  - "NOT_A_PORT=1234:56"
+            """.trimIndent()
+        assertEquals(
+            listOf(8081, 9000, 8082),
+            ComposeDeploy.publishedGuestPorts(yaml),
+        )
+        assertEquals(
+            listOf(8080),
+            ComposeDeploy.publishedGuestPorts(ComposeDeploy.EXAMPLE_YAML),
+        )
+        assertEquals(
+            emptyList<Int>(),
+            ComposeDeploy.publishedGuestPorts("services:\n  web:\n    image: x\n"),
+        )
+    }
+
+    @Test
     fun `project list parsing filters invalid names`() {
         assertEquals(
             listOf("db", "web"),

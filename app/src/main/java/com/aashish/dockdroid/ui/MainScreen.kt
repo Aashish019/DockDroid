@@ -112,6 +112,11 @@ fun MainScreen(vm: VmViewModel = viewModel()) {
                 NavigationBarItem(
                     selected = tab == 3, onClick = { tab = 3 },
                     icon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                    label = { Text("Terminal") },
+                )
+                NavigationBarItem(
+                    selected = tab == 4, onClick = { tab = 4 },
+                    icon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
                     label = { Text("Logs") },
                 )
             }
@@ -138,6 +143,7 @@ fun MainScreen(vm: VmViewModel = viewModel()) {
                 0 -> DashboardTab(state, vm)
                 1 -> ContainersTab(state, vm)
                 2 -> PortsTab(state, vm)
+                3 -> TerminalTab(state, vm)
                 else -> LogsTab(state)
             }
         }
@@ -366,6 +372,7 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     var showDeploy by remember { mutableStateOf(false) }
     var showCompose by remember { mutableStateOf(false) }
     var logsFor by remember { mutableStateOf<DockerContainer?>(null) }
+    var deleteFor by remember { mutableStateOf<DockerContainer?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val mutatingBusy = state.containerActionBusy
@@ -466,6 +473,10 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
                                 onClick = { logsFor = container },
                                 enabled = "logs:${container.id}" !in state.busyActions,
                             ) { Text("Logs") }
+                            TextButton(
+                                onClick = { deleteFor = container },
+                                enabled = !mutatingBusy,
+                            ) { Text("Delete") }
                         }
                     }
                 }
@@ -493,6 +504,37 @@ private fun ContainersTab(state: VmUiState, vm: VmViewModel) {
     }
     logsFor?.let { container ->
         ContainerLogsDialog(container = container, vm = vm, onDismiss = { logsFor = null })
+    }
+    deleteFor?.let { container ->
+        AlertDialog(
+            onDismissRequest = { deleteFor = null },
+            title = { Text("Delete container ${container.name}?") },
+            text = {
+                Text(
+                    (if (container.isRunning) {
+                        "This container is RUNNING. Deleting force-" +
+                            "removes it (docker rm -f) and stops it " +
+                            "immediately. "
+                    } else {
+                        "This removes the container (docker rm -f). "
+                    }) +
+                        "Its writable layer is lost; the image " +
+                        "(${container.image}) is kept. A compose " +
+                        "container comes back on the next compose up."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteFor = null
+                        vm.containerAction("delete", container.id)
+                    },
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteFor = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -728,8 +770,12 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
-            "Forwards map a phone port to a guest port. While the VM runs, " +
-                "new forwards apply immediately via QMP hostfwd_add — no reboot.",
+            "Forwards map a phone port to a guest port. While the VM " +
+                "runs, new forwards apply immediately (QEMU dynamic " +
+                "forward, or the app proxy if QEMU refuses) — no " +
+                "reboot. Saved forwards also apply at VM start. " +
+                "Deploying a service on a guest port other than 8080 " +
+                "adds its forward automatically.",
             style = MaterialTheme.typography.bodySmall,
         )
         BusyBanner(state)
@@ -742,7 +788,11 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                     ) {
                         Text(
                             "127.0.0.1:${forward.hostPort} → guest:${forward.guestPort}" +
-                                if (forward.builtIn) "  (built-in)" else ""
+                                when {
+                                    forward.builtIn -> "  (built-in)"
+                                    forward.viaProxy -> "  (app proxy)"
+                                    else -> ""
+                                }
                         )
                         if (!forward.builtIn) {
                             IconButton(
@@ -777,6 +827,102 @@ private fun PortsTab(state: VmUiState, vm: VmViewModel) {
                     }
                 }
             ) { Icon(Icons.Filled.Add, contentDescription = "Add forward") }
+        }
+    }
+}
+
+/**
+ * Interactive terminal: SSH shell (pty) in the guest as the
+ * docker user. Session persists while this tab is open and is
+ * closed on dispose / VM leaving READY. ANSI escapes are
+ * stripped (no VT100 emulation — full-screen programs like
+ * vim/top will look garbled; line commands read fine).
+ */
+@Composable
+private fun TerminalTab(state: VmUiState, vm: VmViewModel) {
+    val output by vm.terminalOutput.collectAsStateWithLifecycle()
+    val connected by vm.terminalConnected.collectAsStateWithLifecycle()
+    var input by remember { mutableStateOf("") }
+    val scroll = rememberScrollState()
+
+    LaunchedEffect(state.status) {
+        if (state.status == VmStatus.READY && !connected) {
+            vm.connectTerminal()
+        }
+        if (state.status != VmStatus.READY && connected) {
+            vm.disconnectTerminal()
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { vm.disconnectTerminal() }
+    }
+    LaunchedEffect(output) {
+        scroll.animateScrollTo(scroll.maxValue)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Guest shell as docker user (sudo available). Commands " +
+                "run inside the Alpine VM, not on the phone. " +
+                if (connected) "Connected." else "Not connected.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            com.aashish.dockdroid.vm.TerminalCommands.QUICK.forEach { cmd ->
+                TextButton(
+                    onClick = { vm.sendTerminalCommand(cmd) },
+                    enabled = connected,
+                ) { Text(cmd) }
+            }
+        }
+        Card(Modifier.fillMaxWidth().weight(1f)) {
+            SelectionContainer {
+                Text(
+                    output.ifBlank { "(no output yet)" },
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scroll)
+                        .padding(12.dp),
+                )
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                input, { input = it },
+                label = { Text("Command") },
+                singleLine = true,
+                enabled = connected,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    vm.sendTerminalCommand(input)
+                    input = ""
+                },
+                enabled = connected,
+            ) { Text("Send") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(
+                onClick = vm::sendTerminalCtrlC,
+                enabled = connected,
+            ) { Text("Ctrl-C") }
+            TextButton(onClick = vm::clearTerminal) { Text("Clear") }
+            TextButton(
+                onClick = vm::reconnectTerminal,
+                enabled = state.status == VmStatus.READY,
+            ) { Text("Reconnect") }
+            if ("terminal:connect" in state.busyActions) {
+                CircularProgressIndicator()
+            }
         }
     }
 }

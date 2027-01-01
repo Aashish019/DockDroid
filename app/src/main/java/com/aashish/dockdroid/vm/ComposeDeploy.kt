@@ -132,4 +132,58 @@ object ComposeDeploy {
             .distinct()
             .sorted()
             .toList()
+
+    /**
+     * Guest-side published ports from a compose file's short-syntax
+     * `ports:` entries, e.g. `- "8081:80"`, `- 9000:9000`,
+     * `- "127.0.0.1:8081:80"`, `- "8081:80/tcp"`. Used after a
+     * successful deploy to auto-add phone forwards for ports
+     * other than the built-in 8080 (phone bug 2027-01-01: a
+     * service on guest 8081 deployed fine but was unreachable
+     * because no forward existed and dynamic hostfwd_add
+     * failed). Deliberately shallow like [checkComposeYaml]:
+     * long syntax (`published:`) and ranges are not parsed —
+     * the Ports tab remains the manual path. Pure, unit-tested.
+     */
+    fun publishedGuestPorts(yaml: String): List<Int> {
+        val ports = mutableListOf<Int>()
+        var inPortsBlock = false
+        var portsIndent = 0
+        for (rawLine in yaml.lines()) {
+            val line = rawLine.trimEnd()
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = line.length - line.trimStart().length
+            if (trimmed == "ports:" || trimmed.startsWith("ports: ")) {
+                inPortsBlock = true
+                portsIndent = indent
+                // Inline flow style: ports: ["8081:80"]
+                PORT_ENTRY.findAll(trimmed).forEach { match ->
+                    match.groupValues[1].toIntOrNull()
+                        ?.takeIf { it in 1..65535 }
+                        ?.let { ports += it }
+                }
+                continue
+            }
+            if (!inPortsBlock) continue
+            if (indent <= portsIndent && !trimmed.startsWith("-")) {
+                inPortsBlock = false
+                continue
+            }
+            if (trimmed.startsWith("-")) {
+                PORT_ENTRY.find(trimmed)?.groupValues?.get(1)
+                    ?.toIntOrNull()
+                    ?.takeIf { it in 1..65535 }
+                    ?.let { ports += it }
+            }
+        }
+        return ports.distinct()
+    }
+
+    // "8081:80", 127.0.0.1:8081:80, 8081:80/tcp — capture the
+    // published (guest-side) port, i.e. the number before the
+    // last colon that is followed by the container port.
+    private val PORT_ENTRY = Regex(
+        """(?:"|')?(?:\d{1,3}(?:\.\d{1,3}){3}:)?(\d{1,5}):\d{1,5}(?:/(?:tcp|udp))?(?:"|')?"""
+    )
 }

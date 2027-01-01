@@ -21,4 +21,13 @@ object VmRepository {
 
     fun setStatus(status: VmStatus, message: String) =
         update { it.copy(status = status, message = message) }
+
+    /** Append a line to the Logs-tab tail (same cap as the service). */
+    fun appendLog(line: String) = update { state ->
+        state.copy(
+            logTail = (state.logTail + line + "\n").takeLast(MAX_LOG_TAIL_CHARS)
+        )
+    }
+
+    private const val MAX_LOG_TAIL_CHARS = 32_000
 }

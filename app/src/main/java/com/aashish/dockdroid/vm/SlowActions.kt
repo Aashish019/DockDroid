@@ -60,6 +60,9 @@ object DockerTimeouts {
     /** `docker restart` = stop + start, so more than either alone. */
     const val RESTART_MS = 240_000
 
+    /** `docker rm -f` — force-remove, incl. stopping if running. */
+    const val REMOVE_MS = 180_000
+
     /** `docker run -d` deploy, possibly pulling the image first. */
     const val DEPLOY_MS = 600_000
 
