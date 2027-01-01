@@ -134,7 +134,8 @@ class QmpAndQemuCommandTest {
     @Test
     fun `dynamic hostfwd add variants implicit then explicit guest`() {
         // Phone 2027-01-01: dynamic add failed "socket not
-        // created" on Termux QEMU; both spellings verified on
+        // created" (our QmpClient soTimeout-before-connect bug,
+        // not QEMU); both spellings verified on
         // desktop QEMU 8.2.2. Never a no-host-address variant
         // (would bind all interfaces).
         val commands = QmpClient.hostFwdAddCommands(PortForward(8081, 8081))

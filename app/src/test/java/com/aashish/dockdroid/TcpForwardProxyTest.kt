@@ -16,7 +16,8 @@ import java.net.Socket
 
 /**
  * App-side TCP proxy fallback (dynamic hostfwd_add failed on the
- * phone with "socket not created", 2027-01-01). The guest side is
+ * phone 2027-01-01 due to our QmpClient soTimeout-before-connect
+ * bug, since fixed; proxy remains the fallback). The guest side is
  * faked with an echo "tunnel" so the relay logic is tested on the
  * JVM without SSH/QEMU. NOTE: this cannot catch guest sshd
  * policy — Alpine ships `AllowTcpForwarding no`, which refuses

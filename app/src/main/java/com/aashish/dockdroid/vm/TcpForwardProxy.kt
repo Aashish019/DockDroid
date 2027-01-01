@@ -16,15 +16,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Why this exists (phone evidence 2027-01-01): dynamic QMP/HMP
  * `hostfwd_add net0 tcp:127.0.0.1:8081-:8081` while the VM was
  * READY failed with "socket not created", so a compose service
- * on guest 8081 was unreachable from the phone. Boot-time
- * hostfwd (2222/8080) binds fine, and the identical dynamic
- * syntax succeeds on desktop QEMU 8.2.2 (verified in sandbox,
- * both implicit and explicit guest address, incl. remove) —
- * so this is a Termux QEMU 11.1.4 / Android runtime failure of
- * dynamic socket creation, not a syntax error we can fix from
- * the app. The proxy needs no QEMU cooperation at all: SSH
- * already reaches the guest, and direct-tcpip reaches any port
- * published inside it.
+ * on guest 8081 was unreachable from the phone. Root cause was
+ * our own QmpClient setting LocalSocket.soTimeout before
+ * connect() (Android creates the fd in connect()), so the QMP
+ * call threw before hostfwd_add was sent — not a Termux QEMU
+ * failure. That is fixed and dynamic add is expected to work
+ * natively now; this proxy remains as a fallback that needs
+ * no QEMU cooperation at all: SSH already reaches the guest,
+ * and direct-tcpip reaches any port published inside it.
  *
  * Lifecycle: started by the ViewModel only when dynamic
  * hostfwd_add fails while the VM runs. The forward is also

@@ -472,10 +472,12 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                     message = "Saved. It will apply next time the VM starts."
                 } else {
                     // 1) Dynamic QMP hostfwd_add (both spellings).
-                    // Phone evidence 2027-01-01: this failed with
-                    // "socket not created" on Termux QEMU 11.1.4
-                    // while boot-time hostfwd works, so failure is
-                    // expected there and falls through to (2).
+                    // This failed on the phone 2027-01-01 with
+                    // "socket not created", but that was our
+                    // QmpClient setting soTimeout before
+                    // LocalSocket.connect() — now fixed, so this
+                    // is expected to succeed; failure falls
+                    // through to (2).
                     val qmpError = try {
                         qmp.addHostForward(forward) { line ->
                             VmRepository.appendLog(line)

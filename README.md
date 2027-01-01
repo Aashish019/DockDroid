@@ -107,10 +107,13 @@ Key design decisions:
   is bundled in the APK and installed to `files/vm/QEMU_EFI.fd`
   SHA-256 verified.
 - **Dynamic port forwards** try HMP `hostfwd_add`/`hostfwd_remove` through
-  QMP's `human-monitor-command` first. On the author's phone (Termux
-  QEMU 11.1.4, 2027-01-01) dynamic add fails with `socket not created`
-  even though boot-time hostfwd binds fine and the same syntax works on
-  desktop QEMU 8.2.2 — so the app falls back to an **app-side TCP proxy**
+  QMP's `human-monitor-command` first. (On the author's phone this
+  initially failed with `socket not created` — root cause was our
+  QmpClient setting `LocalSocket.soTimeout` before `connect()`, since
+  Android only creates the fd in `connect()`; that also broke snapshot
+  save and clean powerdown. Fixed; dynamic add is expected to work
+  natively.) If dynamic add still fails, the app falls back to an
+  **app-side TCP proxy**
   (binds the phone port itself, relays via SSH direct-tcpip channels
   multiplexed over one shared SSH session to the guest port) and saves
   the forward so it also applies via boot-time hostfwd at next VM

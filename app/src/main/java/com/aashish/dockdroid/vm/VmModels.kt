@@ -150,7 +150,8 @@ data class PortForward(
     /**
      * true when this forward is currently served by the app-side TCP
      * proxy (SSH direct-tcpip) because dynamic QMP hostfwd_add
-     * failed on the phone ("socket not created", 2027-01-01). The
+     * failed (on the phone 2027-01-01 that was our QmpClient
+     * soTimeout-before-connect bug, since fixed). The
      * forward is still saved, so at next VM start QEMU's boot-time
      * hostfwd binds it and the proxy is not needed. Runtime-only:
      * never persisted.
@@ -170,7 +171,8 @@ data class PortForward(
  * Persistence encoding for user port forwards (SharedPreferences
  * string). Saved forwards apply at VM start via boot-time hostfwd
  * (QemuVmService passes them as extraForwards), which is the path
- * proven on the phone; dynamic hostfwd_add is not (see
+ * proven on the phone (dynamic hostfwd_add was blocked by our
+ * QmpClient soTimeout bug until 2027-01-01; see
  * PortForward.viaProxy). Pure, unit-tested. Format:
  * "hostPort:guestPort:protocol" entries joined by commas.
  * Built-ins and the runtime viaProxy flag are never stored.
