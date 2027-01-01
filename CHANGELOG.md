@@ -1,9 +1,11 @@
 # Changelog
 
-## v2.0.0 — 2026-12-31
+## v2.0.0 — 2027-01-01
 
-In-app compose deploy + speed round. (Tag after CI green and a
-phone smoke test; see docs/RELEASE-v2.md.)
+Compose deploy, snapshot/resume, terminal, port-forward fixes.
+Phone-tested 2027-01-01 (compose project + nginx on 8080/8081,
+snapshot resume under a minute). Further speed work lands in
+v2.1; see docs/RELEASE-v2.0.0.md.
 
 - **Deploy compose in the app**: Containers tab → Deploy compose.
   Paste YAML or load a `.yml` file from phone storage; the file is
@@ -13,12 +15,34 @@ phone smoke test; see docs/RELEASE-v2.md.)
   **Compose down**. No manual SSH needed.
 - **Snapshot/resume for fast boot**: Save snapshot when READY
   (`savevm`), Resume snapshot next start (`-loadvm`) with
-  cold-boot fallback on failure. Explicit only; see docs/SPEED.md.
+  cold-boot fallback on failure. Explicit only; resume restores
+  disk/clock/containers to save time. Phone-verified resume
+  under a minute vs ~330 s cold boot; see docs/SPEED.md.
+- **Terminal tab**: SSH shell with pty, quick chips
+  (`docker ps`/`docker images`/`df -h`/`free -m`/`uptime`),
+  Ctrl-C, Clear, Reconnect; stateful ANSI decoding across chunk
+  boundaries. Not VT100 — `vim`/`top` garble.
+- **Container delete** with confirmation (`docker rm -f`);
+  image delete deferred.
+- **Port forwards**: native QMP `hostfwd_add` first, app TCP
+  proxy fallback (SSH direct-tcpip, one shared session) if QEMU
+  refuses; forwards persist across boots, auto-forward new guest
+  ports on deploy. Verification opens a real test channel and
+  distinguishes "test channel OK" from "forward ready, but
+  nothing is listening on guest port N yet".
+- Guest sshd `AllowTcpForwarding local`: baked into provision
+  script, runtime-healed at READY for existing guest-v1 images
+  (idempotent, reload not restart).
+- **QMP fix**: `soTimeout` was set before `connect()` on the
+  Android LocalSocket, so every QMP call threw "socket not
+  created" — breaking savevm, hostfwd_add and clean
+  `system_powerdown`. Connect now happens first, with a
+  regression test on call order; Stop VM powerdowns cleanly.
 - Logs tab strips ANSI escapes for display (edk2/GRUB menu output
   was bracket garbage; raw log unchanged). Boot trims:
   `-boot menu=off,splash-time=0`, GRUB menu timeout 1 s (provision
-  script + runtime heal for existing images). edk2 TPM/TRNG
-  warnings explained in docs/SPEED.md — harmless.
+  script + runtime heal). edk2 TPM/TRNG warnings explained in
+  docs/SPEED.md — harmless.
 - Readiness poll backoff capped at 15 s; guest `rc_parallel` and
   optional pre-pulled images / registry mirror in the provision
   script for the guest-v2 image; direct-kernel-boot code path
@@ -31,7 +55,9 @@ phone smoke test; see docs/RELEASE-v2.md.)
   CI run number).
 
 Known limits: TCG boot ~330 s cold (snapshot resume is the
-workaround), slow container actions, no KVM on unrooted phones.
+workaround), snapshot resume reverts disk to save time, slow
+container actions, terminal not VT100, no image delete, no KVM
+on unrooted phones.
 
 ## v1.0.0 — 2026-12-31
 

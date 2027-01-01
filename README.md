@@ -12,11 +12,13 @@ with Docker Engine and Docker Compose pre-installed inside the guest. The
 app gives you a dashboard, a container manager, dynamic port forwarding,
 and a log view — no root required.
 
-> **Status: v1 verified on a real phone (2026-12-31); v2 in this
-> build.** v1.0.0 (commit `1dcb459`): VM boots (TCG, ~5 minutes),
-> Docker responds, `nginx:alpine` pulls and runs with `-p 8080:80`,
+> **Status: v2.0.0 (2027-01-01), verified on a real phone.**
+> v1.0.0 (2026-12-31): VM boots (TCG, ~5 minutes), Docker
+> responds, `nginx:alpine` pulls and runs with `-p 8080:80`,
 > welcome page at `http://localhost:8080`. v2.0.0 adds in-app
-> compose deploy and snapshot/resume. The APK contains QEMU
+> compose deploy, snapshot/resume (phone-verified resume under
+> a minute), a Terminal tab, container delete, and working
+> dynamic port forwards. The APK contains QEMU
 > (Termux build, fetched at build time) and bundled edk2 firmware;
 > the Alpine+Docker guest image downloads on first run (SHA-256
 > pinned). Still early: boot and container actions are slow under
