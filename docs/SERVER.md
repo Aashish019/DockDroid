@@ -70,7 +70,7 @@ SSH is never reachable from the LAN through DockDroid.
   corruption risk if QEMU is killed. Snapshot first.
 - **Quiet boot** (default off): `quiet loglevel=3` next
   cold boot; fewer Logs diagnostics.
-- **QEMU -nodefaults** (default off, experimental):
+- **QEMU -nodefaults** (default on; phone 193/253s vs 339s):
   early exit auto-retries without it.
 - **Disk cache** button: writeback (default) /
   writethrough (safer, slower) / unsafe (fastest,
@@ -91,7 +91,8 @@ live timer while booting and a final
 booted/sshd listening; SSH/Docker = Docker fully open),
 persisted across app restarts, with Copy/Share buttons —
 screenshot it for A/B toggle tests (author baseline
-2027-01-02: VM 349 s, SSH/Docker 410 s).
+2027-01-02: VM 349 s, SSH/Docker 410 s; card runs
+339 s baseline, 290 s zram, 193/253 s nodefaults).
 
 ## Keep it alive: battery, heat, Android killing apps
 

@@ -635,7 +635,7 @@ private fun ServerModeCard(state: VmUiState, vm: VmViewModel) {
                     },
                 )
                 Text(
-                    "QEMU -nodefaults (experimental; auto-retry without)"
+                    "QEMU -nodefaults (default on; auto-retry without)"
                 )
             }
             Row(

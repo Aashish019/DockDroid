@@ -72,13 +72,11 @@ data class VmConfig(
     val quietBoot: Boolean = false,
     /**
      * QEMU -nodefaults -no-user-config: skip default devices
-     * (VGA/USB/etc probing). Experimental, default off; the
-     * service retries once without it on early QEMU exit.
-     * Serial console is explicit (-nographic), virtio devices
-     * are explicit, so in theory nothing needed is removed —
-     * unproven on the Termux build/phone. docs/SPEED.md.
+     * (VGA/USB/etc probing). Default ON (phone 193/253s vs
+     * 339s baseline 2027-01-02); service retries once
+     * without it on early QEMU exit. docs/SPEED.md.
      */
-    val qemuNoDefaults: Boolean = false,
+    val qemuNoDefaults: Boolean = true,
     /** Drive cache mode; unsafe risks corruption if killed. */
     val diskCacheMode: DiskCacheMode = DiskCacheMode.WRITEBACK,
     // Cmdline from the guest image's limine.conf (verified

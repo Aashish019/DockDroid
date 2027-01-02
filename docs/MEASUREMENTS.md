@@ -370,3 +370,12 @@ is inside QEMU/guest. Real speedups, in order:
   1690 MB free — memory pressure may add paging/thermal slowdown.
   Worth a 1536 MB comparison run before changing the default:
   record boot-to-READY and cached hello-world at 1536 vs 2048.
+
+
+## App boot A/B (author phone, 2027-01-02)
+
+Boot time card, cold boot: baseline READY 339 s
+(OpenRC 40.5 s); zram only 290 s; nodefaults only
+193 s and 253 s (OpenRC 31.9, sshd 180.9, login 200.0,
+Docker 253.0, heals 270.6); stop 58 s clean ACPI.
+Manual earlier: VM 349 s, SSH/Docker 410 s.

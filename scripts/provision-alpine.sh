@@ -341,6 +341,36 @@ done
 rc-update add networking boot || true
 rc-update add docker boot
 rc-update add sshd boot
+# OpenRC trim (app heals same onto old images,
+# GuestOpenRcTrim; author 2027-01-02 OpenRC->sshd 149s,
+# stop 58s): drop swap/cloud-getty (serial login unusable,
+# no passwords), drop default duplicates, cap stop waits.
+# Docker init default retry TERM/60/KILL/10 matched the
+# 58s stop; daemon shutdown-timeout is 5 (below).
+rc-update del swap boot 2>/dev/null || true
+rc-update del cloud-getty boot 2>/dev/null || true
+rc-update del cloud-getty default 2>/dev/null || true
+rc-update del sshd default 2>/dev/null || true
+rc-update del networking default 2>/dev/null || true
+for kv in 'rc_tty_number=1' 'rc_timeout_stopsec="30"'; do
+  key="${kv%%=*}"
+  if grep -q "^#\?$key=" /etc/rc.conf; then
+    sed -i "s|^#\?$key=.*|$kv|" /etc/rc.conf
+  else
+    echo "$kv" >> /etc/rc.conf
+  fi
+done
+mkdir -p /etc/conf.d
+for fkv in 'docker DOCKER_RETRY="TERM/25/KILL/5"' \
+    'sshd key_types_to_generate="ed25519"'; do
+  set -- $fkv; file="/etc/conf.d/$1"; kv="$2"; key="${kv%%=*}"
+  touch "$file"
+  if grep -q "^#\?$key=" "$file"; then
+    sed -i "s|^#\?$key=.*|$kv|" "$file"
+  else
+    echo "$kv" >> "$file"
+  fi
+done
 # Boot stage markers on the serial console: OpenRC service
 # lines may go to tty1/syslog, not ttyAMA0, so the app saw
 # OpenRC at 40.5s then nothing until READY 339s (author
@@ -499,12 +529,11 @@ fi
 #   above (findmnt/e2fsprogs-extra/cloud-utils-growpart).
 #   e2fsprogs itself stays (fsck). doas duplicates sudo.
 # Kept deliberately: acpid (ACPI powerdown), chronyd (clock
-# after snapshot resume), hwdrivers/modules (virtio),
-# cloud-getty (serial console recovery), syslog, sshd,
+# after snapshot resume, default runlevel), hwdrivers/
+# modules (virtio), syslog, sshd,
 # networking, docker. nvme-cli/sgdisk/dosfstools/
 # limine-efi-updater stay for now (small; removal untested
 # against image rebuild tooling — see audit).
-rc-update del swap boot 2>/dev/null || true
 if grep -q '^rc_tty_number=' /etc/rc.conf; then
   sed -i 's/^rc_tty_number=.*/rc_tty_number=1/' /etc/rc.conf
 fi

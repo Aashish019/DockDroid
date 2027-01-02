@@ -356,6 +356,26 @@ class DockerController(
         return GuestTuning.summary(result.stdout)
     }
 
+    /** OpenRC trim heal (GuestOpenRcTrim), once per boot. */
+    suspend fun healOpenRcTrimIfNeeded(): GuestOpenRcTrim.Outcome {
+        if (openRcTrimHealDone.get()) return GuestOpenRcTrim.Outcome.OK
+        val result = exec(
+            GuestOpenRcTrim.healCommand(),
+            timeoutMs = DockerTimeouts.DEFAULT_MS,
+            operation = "guest OpenRC trim",
+            firstCommandAllowance = false,
+        )
+        val outcome = GuestOpenRcTrim.outcome(result.stdout)
+        if (!result.ok || outcome == GuestOpenRcTrim.Outcome.UNKNOWN) {
+            throw SshException(
+                "guest OpenRC trim failed: " +
+                    (result.stderr + result.stdout).trim()
+            )
+        }
+        openRcTrimHealDone.set(true)
+        return outcome
+    }
+
     /** Outcome of one readiness probe (see probeDockerReady). */
     enum class ReadyProbe {
         /** SSH login worked and the Docker API answered. */
@@ -839,6 +859,10 @@ class DockerController(
         private val kernelCmdlineHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
 
+        /** OpenRC trim (GuestOpenRcTrim), once per boot. */
+        private val openRcTrimHealDone =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
         /** Guest I/O tuning (GuestTuning), once per boot. */
         private val guestTuningHealDone =
             java.util.concurrent.atomic.AtomicBoolean(false)
@@ -883,6 +907,7 @@ class DockerController(
             dockerDaemonHealDone.set(false)
             kernelCmdlineHealDone.set(false)
             guestTuningHealDone.set(false)
+            openRcTrimHealDone.set(false)
             closeSharedForwardSession()
         }
 

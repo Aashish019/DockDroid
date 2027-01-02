@@ -50,8 +50,11 @@ data class ServerSettings(
     val guestIoTuning: Boolean = true,
     /**
      * zram swap (lz4, 1.5x guest RAM) heal at READY. Default
-     * off: compression costs emulated CPU; may help or hurt
-     * under TCG — phone A/B before defaulting on.
+     * OFF despite one phone run 290s vs 339s baseline
+     * (2027-01-02): single sample, and nodefaults variance
+     * alone was 193-253s, larger than the 49s zram delta.
+     * Compression costs emulated CPU and snapshot RAM.
+     * Needs repeated A/B before defaulting on.
      */
     val zramSwap: Boolean = false,
     /**
@@ -62,8 +65,13 @@ data class ServerSettings(
     val ext4NoBarrier: Boolean = false,
     /** quiet loglevel=3 cmdline (next cold boot). Default off. */
     val quietBoot: Boolean = false,
-    /** QEMU -nodefaults. Experimental; default off. */
-    val qemuNoDefaults: Boolean = false,
+    /**
+     * QEMU -nodefaults. Default ON: phone 193s and 253s vs
+     * 339s baseline (2027-01-02, both runs faster despite
+     * variance); early-exit fallback retries without it.
+     * Explicit user toggle-off in prefs is still respected.
+     */
+    val qemuNoDefaults: Boolean = true,
     /** Drive cache mode; unsafe = corruption risk if killed. */
     val diskCacheMode: DiskCacheMode = DiskCacheMode.WRITEBACK,
 ) {

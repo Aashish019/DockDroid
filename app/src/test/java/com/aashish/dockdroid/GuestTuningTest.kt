@@ -24,7 +24,7 @@ class GuestTuningTest {
         assertFalse(s.zramSwap)
         assertFalse(s.ext4NoBarrier)
         assertFalse(s.quietBoot)
-        assertFalse(s.qemuNoDefaults)
+        assertTrue(s.qemuNoDefaults) // phone 193/253 vs 339
         assertEquals(DiskCacheMode.WRITEBACK, s.diskCacheMode)
         assertEquals(
             DiskCacheMode.WRITEBACK,
@@ -211,8 +211,15 @@ class GuestTuningTest {
         val dir = Files.createTempDirectory("dockdroid-qemu").toFile()
         try {
             val paths = VmPaths(dir, dir.absolutePath)
+            // Default config: nodefaults ON (phone evidence).
+            assertTrue(
+                QemuCommand.build(paths, kvmAvailable = false)
+                    .joinToString(" ").contains("-nodefaults")
+            )
             val plain = QemuCommand.build(
-                paths, kvmAvailable = false,
+                paths,
+                config = VmConfig(qemuNoDefaults = false),
+                kvmAvailable = false,
             ).joinToString(" ")
             assertFalse(plain.contains("-nodefaults"))
             assertTrue(plain.contains("cache=writeback"))

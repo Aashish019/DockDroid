@@ -125,7 +125,7 @@ class QemuVmService : Service() {
                 ServerSettings.PREF_QUIET_BOOT, false,
             ),
             qemuNoDefaults = prefs.getBoolean(
-                ServerSettings.PREF_QEMU_NODEFAULTS, false,
+                ServerSettings.PREF_QEMU_NODEFAULTS, true,
             ),
             diskCacheMode = DiskCacheMode.fromPref(
                 prefs.getString(ServerSettings.PREF_DISK_CACHE, null),
@@ -976,6 +976,21 @@ class QemuVmService : Service() {
                                     "${e.message}"
                             )
                         }
+                    }
+                    // OpenRC trim for next boot/stop:
+                    // rc_parallel, drop swap/cloud-getty,
+                    // Docker stop retry TERM/25 (was 60).
+                    try {
+                        docker.healOpenRcTrimIfNeeded()
+                        appendLog(
+                            "Guest OpenRC trim ok (parallel " +
+                                "services, faster stop; " +
+                                "applies next boot)."
+                        )
+                    } catch (e: Exception) {
+                        appendLog(
+                            "Guest OpenRC trim failed: ${e.message}"
+                        )
                     }
                     // Heals run after READY (never block it);
                     // timestamp separately so their cost is

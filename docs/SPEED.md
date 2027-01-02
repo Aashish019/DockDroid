@@ -174,7 +174,7 @@ daemons) beats tuning how guest code executes.
 | 7 | Limine timeout 10→1 s (+GRUB/ESP search) | ~9 s per cold boot | **Implemented + in guest-v2**: image boots via Limine, not GRUB (why phone heal said NOT_FOUND); heal handles both |
 | 8 | Host networking deploy | 30 s vs 50 s at old CPU (measured once) | Option exists; re-measure at cortex-a72 |
 | 9 | 1536 MB guest RAM | faster snapshot load/save, less paging; maybe slower Docker | Measure (protocol below) |
-| 10 | `-nodefaults -no-user-config` | removes default VGA/USB/etc probing; seconds (est.) | **Toggle ready** (experimental, default off, early-exit auto-retry without); unproven on Termux build/phone — A/B cold boot |
+| 10 | `-nodefaults -no-user-config` | phone 193s, 253s vs 339s baseline (**measured**, 2027-01-02) | **Default ON**, toggle + early-exit auto-retry without; explicit toggle-off respected |
 | 11 | kernel `quiet loglevel=3` | serial print cost only; small (est.) | **Toggle ready** (default off; cmdline heal + direct append + provision `GUEST_QUIET=1`); loses boot diagnostics in Logs |
 | 12 | OpenRC/initramfs trim | seconds (est.) | Audit done vs guest-v2 image (below); safe items in provision, risky items listed verify-in-guest |
 | 13 | Podroid tuning parity: iothread, `mitigations=off`, tb-size 512, mq-deadline, zram lz4 1.5x, ext4 `noatime,commit=60` (+nobarrier opt-in), overlay `metacopy=on` [5] | est. 10-30% boot/pull; mitigations 5-15% syscall-heavy [5] | **Implemented as toggles/heals** (see below); phone A/B one at a time. Disk cache mode selectable writeback (default) / writethrough / unsafe (corruption risk, labelled) |
@@ -198,7 +198,10 @@ time, cached hello-world).
   commit=60 also baked into fstab by provision).
   commit=60 can lose ~60 s metadata on hard kill; fs
   stays consistent via journal replay.
-- **zram swap** (default off): lz4, 1.5x guest RAM
+- **zram swap** (default off): one phone run 290s vs
+  339s baseline, but single sample and nodefaults variance
+  alone was 193-253s (>49s delta), so not defaulted on;
+  needs repeated A/B. lz4, 1.5x guest RAM
   disksize with `mem_limit` 50% RAM (bounds real memory
   zram can eat), priority 100, heal at READY, idempotent.
   Compression costs emulated CPU — may help (OOM
@@ -222,9 +225,9 @@ time, cached hello-world).
   corruption risk if killed — labelled in UI). Applies
   next VM start, both iothread and plain drive paths.
 - **`-nodefaults -no-user-config -serial stdio`**
-  (default off): on `virt` there is no default VGA/USB
-  to remove and GIC/PL011/RTC/fw_cfg are machine-created,
-  so expected gain is near zero — hygiene/A/B only.
+  (default ON since 2027-01-02 phone runs 193s/253s vs
+  339s baseline; earlier near-zero-gain estimate was
+  wrong on the Termux build/phone).
   `-serial stdio` is required: `-nodefaults` removes the
   serial backend `-nographic` attaches, else the guest
   boots blind (no Logs/stage timing). Early QEMU exit
@@ -263,8 +266,8 @@ Done in provision (next image build):
 - Clear apk cache/tmp, truncate build logs.
 
 Kept deliberately: acpid (ACPI powerdown — Stop VM),
-chronyd (clock after snapshot resume), hwdrivers/modules
-(virtio), cloud-getty (serial recovery console), syslog,
+chronyd (clock after snapshot resume, default runlevel),
+hwdrivers/modules (virtio), syslog,
 dhcpcd (slirp DHCP/DNS), tzdata, limine-efi (bootloader
 updates), mount/e2fsprogs (fsck, ESP temp-mount heals).
 
@@ -367,3 +370,37 @@ that distinguishes guest-slow from grace-waiting.
 Snapshot is not a shutdown shortcut: savevm writes ~RAM
 to qcow2 (minutes) and resume reverts disk to save
 point; powerdown remains the clean stop.
+
+
+## Phone A/B 2027-01-02 + OpenRC trim
+
+Author phone, cold boot, Boot time card: baseline READY
+339s (OpenRC 40.5s); zram only 290s; nodefaults only
+193s, then 253s with finer stages (edk2 0.3, kernel 26.1,
+OpenRC 31.9, sshd banner 180.9, SSH login 200.0, Docker
+API/READY 253.0, heals done 270.6); stop 58s clean ACPI.
+Earlier manual baseline: VM 349s, SSH/Docker 410s.
+
+Decisions: nodefaults default ON (both runs beat
+baseline, fallback retry retained). zram stays default
+OFF (single 49s delta inside 60s run variance; CPU +
+snapshot cost; repeat A/B to revisit).
+
+OpenRC audit of shipped guest rootfs: rc_parallel was
+commented out, rc_tty_number=12, swap+cloud-getty in
+boot, sshd/networking duplicated in default, Docker
+init retry TERM/60/KILL/10 (matches 58s stop),
+rc_timeout_stopsec default 90. Heal (GuestOpenRcTrim,
+after READY, next boot/stop) + provision now:
+rc_parallel=YES, rc_tty_number=1, rc_timeout_stopsec=30,
+remove swap/cloud-getty, ensure networking/ssh-key/sshd/
+docker in boot, drop default duplicates (chronyd kept
+in default), DOCKER_RETRY=TERM/25/KILL/5, daemon.json
+shutdown-timeout 5 insert/replace, sshd host keys
+ed25519 only. Sandbox QEMU 8.2.2, guest-v1 copy, 2 vCPU/2048MB
+(**sandbox, not phone**): baseline docker-ready 148.4s
+(sshd 131.6, stop 26.0s) and 133.2s (sshd 114.9, stop
+24.4s); after heal + nodefaults 128.1s (sshd 110.7,
+stop 20.7s) and 131.1s (sshd 114.8, stop 19.3s).
+Modest sandbox gain, within variance for boot, clearer
+for stop; phone retest of the trim is still required.

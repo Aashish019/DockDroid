@@ -158,7 +158,7 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
             ServerSettings.PREF_QUIET_BOOT, false,
         ),
         qemuNoDefaults = prefs.getBoolean(
-            ServerSettings.PREF_QEMU_NODEFAULTS, false,
+            ServerSettings.PREF_QEMU_NODEFAULTS, true,
         ),
         diskCacheMode = com.aashish.dockdroid.vm.DiskCacheMode
             .fromPref(prefs.getString(ServerSettings.PREF_DISK_CACHE, null)),
