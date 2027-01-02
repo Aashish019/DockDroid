@@ -4,7 +4,9 @@ import com.aashish.dockdroid.vm.AvfProbe
 import com.aashish.dockdroid.vm.BootStageTracker
 import com.aashish.dockdroid.vm.BootStages
 import com.aashish.dockdroid.vm.GuestKernelCmdline
+import com.aashish.dockdroid.vm.DockerController
 import com.aashish.dockdroid.vm.PortForwardMessages
+import com.aashish.dockdroid.vm.ReadyProbePolicy
 import com.aashish.dockdroid.vm.ProxyForwardVerification
 import com.aashish.dockdroid.vm.ServerSettings
 import com.aashish.dockdroid.vm.WatchdogPolicy
@@ -78,6 +80,37 @@ class ServerModeTest {
             BootStages.Stage.SSHD,
             BootStages.classify("Server listening on 0.0.0.0 port 22."),
         )
+        // Alpine wording that was missing on author boot
+        // 2027-01-02 (OpenRC 40.5s -> READY 339s, no
+        // sshd/dockerd stages).
+        assertEquals(
+            BootStages.Stage.SSHD,
+            BootStages.classify(" * Starting OpenSSH server ..."),
+        )
+        assertEquals(
+            BootStages.Stage.DOCKERD,
+            BootStages.classify(" * Starting Docker Daemon ..."),
+        )
+        assertEquals(
+            BootStages.Stage.DOCKERD,
+            BootStages.classify(" * Starting docker ..."),
+        )
+        assertEquals(
+            BootStages.Stage.NETWORKING,
+            BootStages.classify(" * Starting networking ..."),
+        )
+        assertEquals(
+            BootStages.Stage.SSH_KEY,
+            BootStages.classify(
+                "dockdroid-ssh-key: installed app public key",
+            ),
+        )
+        assertEquals(
+            BootStages.Stage.DOCKERD,
+            BootStages.classify(
+                "dockdroid-marker: sshd docker services started",
+            ),
+        )
         assertNull(BootStages.classify("random guest line"))
 
         var now = 10_000L
@@ -91,6 +124,24 @@ class ServerModeTest {
         assertEquals(
             "[boot +20.0s] Docker READY",
             tracker.mark(BootStages.Stage.READY),
+        )
+    }
+
+    @Test
+    fun `ready probe pacing and fail-fast command`() {
+        assertEquals(2_000L, ReadyProbePolicy.intervalMs(false))
+        assertEquals(10_000L, ReadyProbePolicy.intervalMs(true))
+        assertTrue(
+            DockerController.READY_PROBE_COMMAND
+                .contains("[ -S /run/docker.sock ]"),
+        )
+        assertTrue(
+            DockerController.READY_PROBE_COMMAND
+                .contains("docker version"),
+        )
+        assertFalse(
+            DockerController.READY_PROBE_COMMAND
+                .contains("docker info"),
         )
     }
 

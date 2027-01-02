@@ -341,6 +341,38 @@ done
 rc-update add networking boot || true
 rc-update add docker boot
 rc-update add sshd boot
+# Boot stage markers on the serial console: OpenRC service
+# lines may go to tty1/syslog, not ttyAMA0, so the app saw
+# OpenRC at 40.5s then nothing until READY 339s (author
+# boot 2027-01-02). This service depends after sshd+docker
+# in boot and prints explicit markers the app timestamps.
+cat > /etc/init.d/dockdroid-boot-markers <<'EOS'
+#!/sbin/openrc-run
+description="DockDroid boot stage markers to serial console"
+depend() {
+    after sshd docker networking
+}
+start() {
+    for dev in /dev/ttyAMA0 /dev/console; do
+        [ -w "$dev" ] && echo "dockdroid-marker: sshd docker services started" > "$dev" 2>/dev/null
+    done
+    return 0
+}
+EOS
+chmod 755 /etc/init.d/dockdroid-boot-markers
+rc-update add dockdroid-boot-markers boot
+# sshd auth speed: no reverse-DNS lookup per login (classic
+# multi-second SSH delay; under TCG it stretches further),
+# no GSSAPI attempt. Key auth only already.
+for kv in "UseDNS no" "GSSAPIAuthentication no"; do
+  key="${kv%% *}"
+  if grep -q "^#\?$key" /etc/ssh/sshd_config; then
+    sed -i "s/^#\?$key.*/$kv/" /etc/ssh/sshd_config
+  else
+    echo "$kv" >> /etc/ssh/sshd_config
+  fi
+done
+echo "sshd UseDNS/GSSAPI disabled for fast key auth"
 # Tuned daemon.json, written before docker starts so the
 # daemon picks it up on first start: parallel layer downloads
 # (10 vs default 3), local log driver with rotation,
@@ -356,7 +388,7 @@ mkdir -p /etc/docker
   echo '  "max-concurrent-downloads": 10,'
   echo '  "log-driver": "local",'
   echo '  "log-opts": {"max-size": "10m", "max-file": "3"},'
-  printf '  "live-restore": true'
+  printf '  "live-restore": true,\n  "shutdown-timeout": 5'
   if command -v crun >/dev/null 2>&1; then
     printf ',\n  "runtimes": {"crun": {"path": "%s"}},' "$(command -v crun)"
     printf '\n  "default-runtime": "crun"'

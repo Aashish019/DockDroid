@@ -356,18 +356,75 @@ class DockerController(
         return GuestTuning.summary(result.stdout)
     }
 
+    /** Outcome of one readiness probe (see probeDockerReady). */
+    enum class ReadyProbe {
+        /** SSH login worked and the Docker API answered. */
+        READY,
+        /** SSH login worked; dockerd socket/API not up yet. */
+        SSH_OK_DOCKER_DOWN,
+        /** SSH itself did not answer/authenticate yet. */
+        SSH_DOWN,
+    }
+
+    /**
+     * One readiness probe. Cheaper than the old
+     * `docker info` every poll: the shell test fails fast
+     * (no docker CLI, no daemon load) while
+     * /run/docker.sock does not exist, and once it exists
+     * `docker version` (one /version API call) is lighter
+     * than `docker info` (full daemon state). Distinguishes
+     * SSH-up/Docker-down so the service can timestamp the
+     * SSH_AUTH stage inside the OpenRC->READY gap.
+     */
+    suspend fun probeDockerReady(
+        timeoutMs: Int = DockerTimeouts.READY_PROBE_MS,
+    ): ReadyProbe = try {
+        val result = exec(
+            READY_PROBE_COMMAND,
+            timeoutMs = timeoutMs,
+            operation = "Docker readiness check",
+            firstCommandAllowance = false,
+        )
+        when {
+            result.ok -> ReadyProbe.READY
+            NO_DOCKER_SOCK_MARKER in result.stdout ->
+                ReadyProbe.SSH_OK_DOCKER_DOWN
+            // SSH exec ran and returned: login works even if
+            // docker CLI/API errored (daemon still starting).
+            else -> ReadyProbe.SSH_OK_DOCKER_DOWN
+        }
+    } catch (e: Exception) {
+        ReadyProbe.SSH_DOWN
+    }
+
     /** True when SSH answers and Docker daemon is up inside the guest. */
     suspend fun isDockerReady(
         timeoutMs: Int = DockerTimeouts.READY_PROBE_MS,
+    ): Boolean = probeDockerReady(timeoutMs) == ReadyProbe.READY
+
+    /**
+     * Cheap sshd-reachability check: TCP connect to the
+     * forwarded port and read the SSH banner. No auth, no
+     * guest command — before sshd listens, slirp refuses
+     * host-side and the guest spends nothing, unlike a full
+     * SSH probe. Blocking; call off main thread.
+     */
+    fun sshBannerReachable(
+        timeoutMs: Int = ReadyProbePolicy.BANNER_TIMEOUT_MS,
     ): Boolean = try {
-        exec(
-            "docker info --format '{{.ServerVersion}}'",
-            timeoutMs = timeoutMs,
-            operation = "Docker readiness check",
-            // Must not consume the first-command allowance: READY is
-            // only reached after this succeeds.
-            firstCommandAllowance = false,
-        ).ok
+        java.net.Socket().use { socket ->
+            socket.connect(
+                java.net.InetSocketAddress(
+                    "127.0.0.1", config.sshHostPort,
+                ),
+                timeoutMs,
+            )
+            socket.soTimeout = timeoutMs
+            val buf = ByteArray(64)
+            val n = socket.inputStream.read(buf)
+            n > 0 && String(buf, 0, n, Charsets.US_ASCII)
+                .startsWith("SSH-")
+        }
     } catch (e: Exception) {
         false
     }
@@ -737,6 +794,14 @@ class DockerController(
     )
 
     companion object {
+        const val NO_DOCKER_SOCK_MARKER = "DOCKDROID_NO_DOCKER_SOCK"
+
+        /** Fail-fast readiness command; see probeDockerReady. */
+        const val READY_PROBE_COMMAND =
+            "if [ -S /run/docker.sock ]; then " +
+                "docker version --format '{{.Server.Version}}'; " +
+                "else echo $NO_DOCKER_SOCK_MARKER; exit 3; fi"
+
         /**
          * Shared across instances: the service (readiness polling) and
          * the ViewModel (user actions) each own a DockerController,

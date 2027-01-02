@@ -38,7 +38,8 @@ data class BootTiming(
 
     /** VM booted: sshd listening, else dockerd/OpenRC fallback. */
     val vmElapsedMs: Long?
-        get() = elapsedOf(BootStages.Stage.SSHD)
+        get() = elapsedOf(BootStages.Stage.SSH_REACHABLE)
+            ?: elapsedOf(BootStages.Stage.SSHD)
             ?: elapsedOf(BootStages.Stage.DOCKERD)
             ?: elapsedOf(BootStages.Stage.OPENRC)
 
@@ -135,6 +136,53 @@ data class BootTiming(
                 stages = stages,
                 finished = parts[2] == "1",
                 resumeSnapshot = parts[3] == "1",
+            )
+        }
+    }
+}
+
+
+/**
+ * Stop timer (author 2027-01-02: "stop time also very
+ * high"). Same idea as boot timer: live elapsed while
+ * STOPPING, final duration + how it ended, persisted.
+ * Outcome tells whether the 60s ACPI grace was the cost
+ * (grace-expired) or the guest shut down cleanly sooner.
+ */
+data class StopTiming(
+    val startedAtMs: Long,
+    /** Null while still stopping. */
+    val durationMs: Long? = null,
+    /** clean / grace-expired-killed / rejected-killed / short-grace */
+    val outcome: String? = null,
+) {
+    fun headline(nowMs: Long): String {
+        val d = durationMs
+        return if (d == null) {
+            "Stopping… " +
+                BootTiming.formatSeconds(nowMs - startedAtMs)
+        } else {
+            "Stopped in ${BootTiming.formatSeconds(d)}" +
+                (outcome?.let { " ($it)" } ?: "")
+        }
+    }
+
+    fun encode(): String =
+        "v1|$startedAtMs|${durationMs ?: -1}|${outcome ?: ""}"
+
+    companion object {
+        const val PREF_LAST_STOP = "last_stop_timing"
+
+        fun decode(encoded: String?): StopTiming? {
+            if (encoded.isNullOrBlank()) return null
+            val parts = encoded.split("|")
+            if (parts.size != 4 || parts[0] != "v1") return null
+            val started = parts[1].toLongOrNull() ?: return null
+            val duration = parts[2].toLongOrNull() ?: return null
+            return StopTiming(
+                startedAtMs = started,
+                durationMs = duration.takeIf { it >= 0 },
+                outcome = parts[3].ifBlank { null },
             )
         }
     }

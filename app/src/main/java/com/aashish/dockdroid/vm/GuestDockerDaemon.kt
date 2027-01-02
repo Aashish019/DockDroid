@@ -41,7 +41,8 @@ object GuestDockerDaemon {
         "  \"max-concurrent-downloads\": 10,\n" +
         "  \"log-driver\": \"local\",\n" +
         "  \"log-opts\": {\"max-size\": \"10m\", \"max-file\": \"3\"},\n" +
-        "  \"live-restore\": true\n" +
+        "  \"live-restore\": true,\n" +
+        "  \"shutdown-timeout\": 5\n" +
         "}\n"
 
     /**

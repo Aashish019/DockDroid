@@ -169,9 +169,16 @@ object BootStages {
         KERNEL("Linux kernel starting"),
         INITRAMFS("initramfs / mounting root"),
         OPENRC("OpenRC init"),
-        SSHD("sshd listening"),
+        NETWORKING("networking starting"),
+        SSH_KEY("SSH key installed"),
+        SSHD("sshd starting (serial)"),
+        SSH_REACHABLE("sshd reachable (SSH banner)"),
+        SSH_AUTH("SSH login works"),
+        CONTAINERD("containerd starting"),
         DOCKERD("dockerd starting"),
+        DOCKER_API("Docker API answering"),
         READY("Docker READY"),
+        HEALS_DONE("post-READY heals done"),
     }
 
     /** Stage a serial line belongs to, or null. Pure. */
@@ -188,9 +195,27 @@ object BootStages {
                 "freeing initrd" in l || "run /init" in l -> Stage.INITRAMFS
             "openrc" in l || "alpine init" in l ||
                 "loading boot drivers" in l -> Stage.OPENRC
+            // Alpine OpenRC ebegin lines (author boot
+            // 2027-01-02: sshd/dockerd stages missing —
+            // Alpine says "Starting OpenSSH server" and
+            // "Starting Docker Daemon"/"Starting docker",
+            // neither matched the old patterns; sshd's
+            // "Server listening" goes to syslog, not serial).
+            "starting networking" in l || "udhcpc" in l ||
+                "dhcp" in l && "lease" in l -> Stage.NETWORKING
+            "dockdroid-ssh-key: installed" in l ||
+                "installing dockdroid ssh key" in l ->
+                Stage.SSH_KEY
             "server listening on" in l && "22" in l ||
-                "starting sshd" in l -> Stage.SSHD
-            "dockerd" in l || "docker daemon" in l ||
+                "starting sshd" in l ||
+                "starting openssh" in l ||
+                "openssh server" in l -> Stage.SSHD
+            "starting containerd" in l ||
+                "containerd" in l && "starting" in l ->
+                Stage.CONTAINERD
+            "dockdroid-marker:" in l ||
+                "starting docker" in l || "dockerd" in l ||
+                "docker daemon" in l ||
                 "api listen" in l -> Stage.DOCKERD
             else -> null
         }
@@ -236,4 +261,33 @@ class BootStageTracker(
             },
             resumeSnapshot = resumeSnapshot,
         )
+}
+
+
+/**
+ * Readiness-probe pacing (author boot 2027-01-02: OpenRC at
+ * 40.5s, READY at 339s — a 298s gap with no sshd/dockerd
+ * stage lines). Until sshd answers, probing is a cheap TCP
+ * banner check host-side (slirp refuses fast, guest spends
+ * nothing), so poll often. Once sshd is up, every full
+ * SSH+Docker probe costs the emulated guest a handshake,
+ * auth and a docker CLI run on the same 2 vCPUs dockerd is
+ * starting on — polling that every 5-15s competes with the
+ * startup it is waiting for. So full probes are spaced
+ * wider, and the probe command fails fast when the docker
+ * socket does not exist yet (see DockerController).
+ */
+object ReadyProbePolicy {
+    /** TCP banner checks before sshd is reachable. */
+    const val BANNER_INTERVAL_MS = 2_000L
+
+    /** Full SSH+Docker probes once sshd answers. */
+    const val DOCKER_INTERVAL_MS = 10_000L
+
+    /** Banner read/connect budget per check. */
+    const val BANNER_TIMEOUT_MS = 2_000
+
+    fun intervalMs(sshdReachable: Boolean): Long =
+        if (sshdReachable) DOCKER_INTERVAL_MS
+        else BANNER_INTERVAL_MS
 }

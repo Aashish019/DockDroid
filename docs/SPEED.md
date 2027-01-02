@@ -313,3 +313,57 @@ ESP at /boot/efi): https://repos.pyro1121.com/p/alpine/alpine/cloud/alpine-cloud
    down; deploy again (cached) and note time.
 4. Optional: 1536 MB vs 2048 MB guest RAM boot/deploy comparison
    (needs config change; only if memory pressure is suspected).
+
+## OpenRC->READY gap (author boot 2027-01-02)
+
+Measured: QEMU 0s, edk2 0.3s, kernel 28.8s, initramfs
+28.9s, OpenRC 40.5s, READY 339s. Firmware+kernel are only
+~40s; the 298s gap is OpenRC services + sshd + dockerd/
+containerd + first Docker API answer under TCG, plus
+restart-unless-stopped containers coming back.
+
+Why sshd/dockerd stages were missing: Alpine OpenRC says
+"Starting OpenSSH server" / "Starting Docker Daemon",
+which the old patterns did not match, and sshd's
+"Server listening" goes to syslog, not serial. Patterns
+fixed; guest-v2 provision also adds a serial marker
+service after sshd+docker and sshd UseDNS/GSSAPI off.
+
+Heals do NOT block READY: they launch after READY is set
+(scope.launch in pollDockerReady). They are now
+timestamped as their own stage (HEALS_DONE).
+
+Probe cost hypothesis: the old poller ran a full SSH
+session + `docker info` every 5-15s from QEMU launch.
+Before sshd listens that is refused host-side (cheap),
+but once sshd is up each probe burns emulated CPU
+(handshake/auth/docker CLI) on the same 2 vCPUs dockerd
+is starting on. New pacing: 2s TCP banner checks until
+sshd answers (no auth), then full probes every 10s with
+a fail-fast socket test + `docker version` instead of
+`docker info`. New stages SSH_REACHABLE / SSH_AUTH /
+DOCKER_API split the gap on the next phone boot; if
+SSH_AUTH is early and DOCKER_API late, dockerd/containerd
++ container restart is the cost, not SSH.
+
+## Shutdown (author 2027-01-02: stop time very high)
+
+Stop path: QMP ACPI system_powerdown, wait up to 60s
+grace (ShutdownPolicy), then destroy() + 3s +
+destroyForcibly. So worst case is ~63s+ by design when
+the guest does not finish clean shutdown in grace; exit
+is polled every 250ms, so a clean guest exits as soon as
+it powers off. Inside the guest OpenRC stops services
+(rc_parallel=YES also parallelises shutdown): dockerd
+stop waits for containers (default 10s stop grace each,
+stretched under TCG; live-restore means containers are
+not stopped by dockerd itself), then sshd/networking/
+chronyd/syslog, filesystem sync/unmount. New daemon
+templates set shutdown-timeout 5 (guest-v2/heal when
+daemon.json absent; existing images keep theirs).
+Stop timer on Dashboard + [stop +Xs] Logs lines show
+duration and outcome (clean vs grace-expired-killed) —
+that distinguishes guest-slow from grace-waiting.
+Snapshot is not a shutdown shortcut: savevm writes ~RAM
+to qcow2 (minutes) and resume reverts disk to save
+point; powerdown remains the clean stop.

@@ -101,6 +101,14 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
                             null,
                         )
                     ),
+                stopTiming = it.stopTiming
+                    ?: com.aashish.dockdroid.vm.StopTiming.decode(
+                        prefs.getString(
+                            com.aashish.dockdroid.vm.StopTiming
+                                .PREF_LAST_STOP,
+                            null,
+                        )
+                    ),
             )
         }
         // Restore saved user forwards: they apply at VM start via

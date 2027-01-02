@@ -4,6 +4,7 @@ import com.aashish.dockdroid.vm.BootStageTime
 import com.aashish.dockdroid.vm.BootStageTracker
 import com.aashish.dockdroid.vm.BootStages
 import com.aashish.dockdroid.vm.BootTiming
+import com.aashish.dockdroid.vm.StopTiming
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -59,7 +60,7 @@ class BootTimerTest {
     fun `share text has headline and stage lines`() {
         val text = authorTiming().shareText(nowMs = 0)
         assertTrue(text.contains("READY in 410s (VM 349s, SSH/Docker 410s)"))
-        assertTrue(text.contains("[boot +349.0s] sshd listening"))
+        assertTrue(text.contains("[boot +349.0s] sshd starting (serial)"))
         assertTrue(text.contains("[boot +410.0s] Docker READY"))
         assertTrue(text.contains("SSH/Docker = Docker fully open"))
     }
@@ -92,5 +93,23 @@ class BootTimerTest {
             "READY in 410s (VM 349s, SSH/Docker 410s)",
             snapshot.headline(now),
         )
+    }
+
+    @Test
+    fun `stop timing headline and encode roundtrip`() {
+        val live = StopTiming(startedAtMs = 1_000L)
+        assertEquals("Stopping… 12s", live.headline(13_000L))
+        val done = StopTiming(
+            startedAtMs = 1_000L,
+            durationMs = 63_000L,
+            outcome = "grace expired, QEMU killed",
+        )
+        assertEquals(
+            "Stopped in 63s (grace expired, QEMU killed)",
+            done.headline(999_000L),
+        )
+        assertEquals(done, StopTiming.decode(done.encode()))
+        assertNull(StopTiming.decode("garbage"))
+        assertNull(StopTiming.decode(null))
     }
 }

@@ -349,6 +349,8 @@ data class VmUiState(
      * restored from prefs on launch as the last finished boot.
      */
     val bootTiming: BootTiming? = null,
+    /** Stop timer, same card as boot timer. */
+    val stopTiming: StopTiming? = null,
 ) {
     /** Any mutating container/image action or deploy running. */
     val containerActionBusy: Boolean

@@ -385,6 +385,16 @@ class QemuVmService : Service() {
         // its filesystem. The short grace is only for STARTING, or when
         // QMP never connected at all.
         val statusBeforeStop = VmRepository.state.value.status
+        val stopStartedAtMs = System.currentTimeMillis()
+        VmRepository.update {
+            it.copy(stopTiming = StopTiming(stopStartedAtMs))
+        }
+        fun stopStage(label: String) {
+            val s = (System.currentTimeMillis() -
+                stopStartedAtMs) / 1000.0
+            appendLog("[stop +${"%.1f".format(s)}s] $label")
+        }
+        stopStage("stop requested (status $statusBeforeStop)")
         VmRepository.setStatus(VmStatus.STOPPING, "Shutting the guest down cleanly…")
         updateNotification("Shutting down Alpine VM…")
 
@@ -412,6 +422,7 @@ class QemuVmService : Service() {
             }
         }
         val qmpOk = outcome == QmpPowerdownOutcome.ACCEPTED
+        stopStage("ACPI powerdown outcome: $outcome")
         if (!qmpOk && process.isAlive) {
             appendLog(
                 "QMP system_powerdown failed ($lastQmpError); falling back to signals."
@@ -440,6 +451,33 @@ class QemuVmService : Service() {
             delay(3_000)
             if (process.isAlive) process.destroyForcibly()
         }
+        val stopOutcome = when {
+            exited && qmpOk -> "clean ACPI shutdown"
+            exited -> "QEMU exited"
+            qmpOk -> "grace expired, QEMU killed"
+            outcome == QmpPowerdownOutcome.REJECTED ->
+                "powerdown rejected, QEMU killed"
+            else -> "short grace, QEMU killed"
+        }
+        stopStage("QEMU exited: $stopOutcome")
+        val stopTiming = StopTiming(
+            startedAtMs = stopStartedAtMs,
+            durationMs = System.currentTimeMillis() -
+                stopStartedAtMs,
+            outcome = stopOutcome,
+        )
+        VmRepository.update { it.copy(stopTiming = stopTiming) }
+        getSharedPreferences("dockdroid", MODE_PRIVATE)
+            .edit()
+            .putString(
+                StopTiming.PREF_LAST_STOP,
+                stopTiming.encode(),
+            )
+            .apply()
+        appendLog(
+            "Stop time: " +
+                stopTiming.headline(System.currentTimeMillis())
+        )
         cleanupAfterExit(stopSelfAfter)
     }
 
@@ -720,16 +758,61 @@ class QemuVmService : Service() {
      * does not consume the first-command timeout allowance (see
      * FirstCommandTracker).
      */
+    /** Mark a boot stage once, log + publish it. */
+    private fun markBootStage(stage: BootStages.Stage) {
+        bootStageTracker?.mark(stage)?.let {
+            appendLog(it)
+            publishBootTiming()
+        }
+    }
+
+    /** Persist current boot timing for the Dashboard card. */
+    private fun persistBootTiming() {
+        VmRepository.state.value.bootTiming?.let { timing ->
+            getSharedPreferences("dockdroid", MODE_PRIVATE)
+                .edit()
+                .putString(
+                    BootTiming.PREF_LAST_BOOT,
+                    timing.encode(),
+                )
+                .apply()
+        }
+    }
+
     private suspend fun pollDockerReady() {
         val docker = DockerController(paths, effectiveConfig())
-        var intervalMs = READY_POLL_INTERVAL_MS
         var slowBootNoted = false
+        var sshdReachable = false
+        var probeAttempts = 0
         val deadlineForNote = System.currentTimeMillis() + SLOW_BOOT_NOTE_MS
         while (qemuProcess?.isAlive == true && !stopRequested) {
-            if (docker.isDockerReady()) {
-                bootStageTracker?.mark(BootStages.Stage.READY)
-                    ?.let { appendLog(it) }
-                publishBootTiming()
+            // Cheap banner check first: no SSH auth/docker
+            // load on the guest until sshd actually answers
+            // (ReadyProbePolicy). Snapshot resume: sshd is
+            // already up, banner succeeds immediately.
+            if (!sshdReachable) {
+                sshdReachable = withContext(Dispatchers.IO) {
+                    docker.sshBannerReachable()
+                }
+                if (sshdReachable) {
+                    markBootStage(BootStages.Stage.SSH_REACHABLE)
+                } else {
+                    delay(ReadyProbePolicy.BANNER_INTERVAL_MS)
+                    continue
+                }
+            }
+            probeAttempts++
+            val probe = docker.probeDockerReady()
+            if (probe != DockerController.ReadyProbe.SSH_DOWN) {
+                markBootStage(BootStages.Stage.SSH_AUTH)
+            }
+            if (probe == DockerController.ReadyProbe.READY) {
+                markBootStage(BootStages.Stage.DOCKER_API)
+                markBootStage(BootStages.Stage.READY)
+                appendLog(
+                    "Readiness: $probeAttempts full probe(s) " +
+                        "after sshd banner."
+                )
                 // Persist last finished boot for the Dashboard
                 // card after app restarts + log the headline.
                 VmRepository.state.value.bootTiming?.let { timing ->
@@ -737,14 +820,8 @@ class QemuVmService : Service() {
                         "Boot time: " +
                             timing.headline(System.currentTimeMillis())
                     )
-                    getSharedPreferences("dockdroid", MODE_PRIVATE)
-                        .edit()
-                        .putString(
-                            BootTiming.PREF_LAST_BOOT,
-                            timing.encode(),
-                        )
-                        .apply()
                 }
+                persistBootTiming()
                 VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
                 startWatchdog(docker)
                 updateNotification("Alpine VM ready — Docker is up")
@@ -900,6 +977,11 @@ class QemuVmService : Service() {
                             )
                         }
                     }
+                    // Heals run after READY (never block it);
+                    // timestamp separately so their cost is
+                    // visible and not blamed on boot.
+                    markBootStage(BootStages.Stage.HEALS_DONE)
+                    persistBootTiming()
                 }
                 return
             }
@@ -913,8 +995,9 @@ class QemuVmService : Service() {
                     )
                 }
             }
-            delay(intervalMs)
-            intervalMs = (intervalMs * 3 / 2).coerceAtMost(READY_POLL_MAX_INTERVAL_MS)
+            // Space full probes so they do not compete
+            // with dockerd startup (ReadyProbePolicy).
+            delay(ReadyProbePolicy.intervalMs(sshdReachable))
         }
     }
 
@@ -1149,13 +1232,7 @@ class QemuVmService : Service() {
         // Grace periods before destroy() live in ShutdownPolicy.
         private const val QMP_CONNECT_RETRY_MS = 5_000L
         private const val WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L // 4 hours
-        private const val READY_POLL_INTERVAL_MS = 5_000L
-        // Cap backoff at 15 s (was 30 s): readiness detection latency
-        // after Docker actually answers is at most one interval, and
-        // SSH attempts to a not-yet-listening forwarded port are
-        // refused host-side, so polling this often costs the guest
-        // little. See docs/SPEED.md.
-        private const val READY_POLL_MAX_INTERVAL_MS = 15_000L
+        // Readiness pacing lives in ReadyProbePolicy.
         // -loadvm failure exits within seconds; a guest that ran
         // longer than this died for another reason, no fallback.
         private const val SNAPSHOT_FALLBACK_WINDOW_MS = 180_000L

@@ -353,7 +353,8 @@ private fun BootTimerCard(state: VmUiState) {
     val context = LocalContext.current
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     val booting = state.status == VmStatus.STARTING ||
-        state.status == VmStatus.RUNNING
+        state.status == VmStatus.RUNNING ||
+        state.status == VmStatus.STOPPING
     LaunchedEffect(booting, timing?.startedAtMs) {
         while (booting) {
             nowMs = System.currentTimeMillis()
@@ -367,7 +368,7 @@ private fun BootTimerCard(state: VmUiState) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                "Boot time",
+                "Boot / stop time",
                 style = MaterialTheme.typography.titleMedium,
             )
             if (timing == null) {
@@ -387,6 +388,13 @@ private fun BootTimerCard(state: VmUiState) {
                     timing.headline(nowMs),
                     style = MaterialTheme.typography.headlineSmall,
                 )
+                state.stopTiming?.let { stop ->
+                    Text(
+                        stop.headline(nowMs),
+                        style = MaterialTheme.typography
+                            .headlineSmall,
+                    )
+                }
                 Text(
                     "VM = guest booted (sshd listening). " +
                         "SSH/Docker = Docker fully open (READY)." +
