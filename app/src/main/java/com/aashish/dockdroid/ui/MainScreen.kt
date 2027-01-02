@@ -263,6 +263,8 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
             }
         }
 
+        BootTimerCard(state)
+
         ServerModeCard(state, vm)
 
         Card(Modifier.fillMaxWidth()) {
@@ -332,6 +334,111 @@ private fun DashboardTab(state: VmUiState, vm: VmViewModel) {
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Boot timer card: live elapsed while booting, then
+ * "READY in Xs (VM Xs, SSH/Docker Xs)" with every stage
+ * timestamp — made to screenshot for A/B toggle tests.
+ * VM = guest booted (sshd listening); SSH/Docker = Docker
+ * fully open (READY). Last finished boot is persisted.
+ */
+@Composable
+private fun BootTimerCard(state: VmUiState) {
+    val timing = state.bootTiming
+    val context = LocalContext.current
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    val booting = state.status == VmStatus.STARTING ||
+        state.status == VmStatus.RUNNING
+    LaunchedEffect(booting, timing?.startedAtMs) {
+        while (booting) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+        nowMs = System.currentTimeMillis()
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Boot time",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (timing == null) {
+                Text(
+                    "No boot timed yet. Tap Start VM — the timer " +
+                        "runs here until Docker is fully open.",
+                )
+            } else {
+                if (!timing.finished && !booting) {
+                    Text(
+                        "Last boot did not finish (VM stopped " +
+                            "before Docker opened).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text(
+                    timing.headline(nowMs),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    "VM = guest booted (sshd listening). " +
+                        "SSH/Docker = Docker fully open (READY)." +
+                        if (timing.resumeSnapshot) {
+                            " This start resumed a snapshot."
+                        } else {
+                            " Cold boot."
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                timing.stages.forEach { stageTime ->
+                    Text(
+                        com.aashish.dockdroid.vm.BootStages.format(
+                            stageTime.stage,
+                            stageTime.elapsedMs,
+                        ),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val clipboard = context.getSystemService(
+                            android.content.ClipboardManager::class.java,
+                        )
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                "DockDroid boot time",
+                                timing.shareText(
+                                    System.currentTimeMillis(),
+                                ),
+                            )
+                        )
+                    }) { Text("Copy boot time") }
+                    OutlinedButton(onClick = {
+                        val send = android.content.Intent(
+                            android.content.Intent.ACTION_SEND,
+                        ).apply {
+                            type = "text/plain"
+                            putExtra(
+                                android.content.Intent.EXTRA_TEXT,
+                                timing.shareText(
+                                    System.currentTimeMillis(),
+                                ),
+                            )
+                        }
+                        context.startActivity(
+                            android.content.Intent.createChooser(
+                                send, "Share boot time",
+                            )
+                        )
+                    }) { Text("Share boot time") }
                 }
             }
         }

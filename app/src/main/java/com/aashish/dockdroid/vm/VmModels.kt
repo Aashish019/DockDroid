@@ -343,6 +343,12 @@ data class VmUiState(
     val serverSettings: ServerSettings = ServerSettings.DEFAULT,
     /** AVF probe one-liner for Dashboard (null until probed). */
     val avfSummary: String? = null,
+    /**
+     * Boot timer for the Dashboard card: live while booting,
+     * final "READY in Xs (VM Xs, SSH/Docker Xs)" after, and
+     * restored from prefs on launch as the last finished boot.
+     */
+    val bootTiming: BootTiming? = null,
 ) {
     /** Any mutating container/image action or deploy running. */
     val containerActionBusy: Boolean

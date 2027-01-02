@@ -88,9 +88,20 @@ class VmViewModel(application: Application) : AndroidViewModel(application) {
         application.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
 
     init {
-        // Server-mode settings (persisted toggles).
+        // Server-mode settings (persisted toggles) + last
+        // finished boot timing for the Dashboard timer card.
         VmRepository.update {
-            it.copy(serverSettings = loadServerSettings())
+            it.copy(
+                serverSettings = loadServerSettings(),
+                bootTiming = it.bootTiming
+                    ?: com.aashish.dockdroid.vm.BootTiming.decode(
+                        prefs.getString(
+                            com.aashish.dockdroid.vm.BootTiming
+                                .PREF_LAST_BOOT,
+                            null,
+                        )
+                    ),
+            )
         }
         // Restore saved user forwards: they apply at VM start via
         // boot-time hostfwd (the phone-proven path), so a forward

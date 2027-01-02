@@ -58,6 +58,10 @@ class QemuVmService : Service() {
     @Volatile
     private var bootStageTracker: BootStageTracker? = null
 
+    /** Boot-timer start; kept across early-exit fallback retries. */
+    @Volatile
+    private var bootStartedAtMs: Long = 0
+
     /**
      * Early-exit fallbacks for experimental boot features:
      * if QEMU exits early with direct-kernel / -nodefaults /
@@ -202,9 +206,15 @@ class QemuVmService : Service() {
         }
         if (!resume) snapshotFallbackDone = false
         if (!fallbackRetry) fallbackDisabled.clear()
-        bootStageTracker = BootStageTracker(System.currentTimeMillis())
+        // Boot timer: fresh start resets; a fallback retry keeps
+        // the original start so the total is the user's real wait.
+        if (!fallbackRetry || bootStartedAtMs == 0L) {
+            bootStartedAtMs = System.currentTimeMillis()
+        }
+        bootStageTracker = BootStageTracker(bootStartedAtMs)
         bootStageTracker?.mark(BootStages.Stage.QEMU_LAUNCH)
             ?.let { appendLog(it) }
+        publishBootTiming()
         // Fresh boot: the first user Docker command gets the extended
         // first-command-after-boot timeout budget again.
         DockerController.resetFirstCommandAllowance()
@@ -530,8 +540,10 @@ class QemuVmService : Service() {
             process.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
                     appendLog(line)
-                    bootStageTracker?.onLine(line)
-                        ?.let { appendLog(it) }
+                    bootStageTracker?.onLine(line)?.let {
+                        appendLog(it)
+                        publishBootTiming()
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -717,6 +729,22 @@ class QemuVmService : Service() {
             if (docker.isDockerReady()) {
                 bootStageTracker?.mark(BootStages.Stage.READY)
                     ?.let { appendLog(it) }
+                publishBootTiming()
+                // Persist last finished boot for the Dashboard
+                // card after app restarts + log the headline.
+                VmRepository.state.value.bootTiming?.let { timing ->
+                    appendLog(
+                        "Boot time: " +
+                            timing.headline(System.currentTimeMillis())
+                    )
+                    getSharedPreferences("dockdroid", MODE_PRIVATE)
+                        .edit()
+                        .putString(
+                            BootTiming.PREF_LAST_BOOT,
+                            timing.encode(),
+                        )
+                        .apply()
+                }
                 VmRepository.setStatus(VmStatus.READY, "VM ready — Docker is responding.")
                 startWatchdog(docker)
                 updateNotification("Alpine VM ready — Docker is up")
@@ -1010,6 +1038,13 @@ class QemuVmService : Service() {
             } else 0,
             accelerator = accelerator,
         )
+    }
+
+    /** Publish the boot-timer snapshot for the Dashboard card. */
+    private fun publishBootTiming() {
+        val timing = bootStageTracker
+            ?.snapshot(resumeSnapshot = resumeAttempted) ?: return
+        VmRepository.update { it.copy(bootTiming = timing) }
     }
 
     @Synchronized

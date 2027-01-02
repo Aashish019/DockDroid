@@ -84,7 +84,14 @@ container actions tens of seconds under TCG on the author's
 phone; snapshot resume under a minute. Stage timings now
 appear in Logs as `[boot +12.3s] …` lines (firmware /
 bootloader / kernel / initramfs / OpenRC / sshd / dockerd /
-READY) so boot work can be measured, not guessed.
+READY) so boot work can be measured, not guessed. The
+Dashboard **Boot time** card shows the same stages with a
+live timer while booting and a final
+`READY in Xs (VM Xs, SSH/Docker Xs)` headline (VM = guest
+booted/sshd listening; SSH/Docker = Docker fully open),
+persisted across app restarts, with Copy/Share buttons —
+screenshot it for A/B toggle tests (author baseline
+2027-01-02: VM 349 s, SSH/Docker 410 s).
 
 ## Keep it alive: battery, heat, Android killing apps
 

@@ -212,14 +212,28 @@ class BootStageTracker(
     private val startedAtMs: Long,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
-    private val seen = mutableSetOf<BootStages.Stage>()
+    private val times = mutableListOf<BootStageTime>()
 
     @Synchronized
     fun mark(stage: BootStages.Stage): String? {
-        if (!seen.add(stage)) return null
-        return BootStages.format(stage, nowMs() - startedAtMs)
+        if (times.any { it.stage == stage }) return null
+        val elapsedMs = (nowMs() - startedAtMs).coerceAtLeast(0)
+        times += BootStageTime(stage, elapsedMs)
+        return BootStages.format(stage, elapsedMs)
     }
 
     fun onLine(line: String): String? =
         BootStages.classify(line)?.let { mark(it) }
+
+    /** Dashboard boot-timer snapshot (see BootTimer.kt). */
+    @Synchronized
+    fun snapshot(resumeSnapshot: Boolean = false): BootTiming =
+        BootTiming(
+            startedAtMs = startedAtMs,
+            stages = times.toList(),
+            finished = times.any {
+                it.stage == BootStages.Stage.READY
+            },
+            resumeSnapshot = resumeSnapshot,
+        )
 }
